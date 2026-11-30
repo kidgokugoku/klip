@@ -1,5 +1,6 @@
 mod commands;
 mod platform;
+mod updater;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use clipboard_rs::{
     Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext,
     ContentFormat, common::RustImage,
 };
-use klip_core::config::{default_data_dir, load_or_create_config};
+use klip_core::config::{DEFAULT_AUTO_SYNC_SECS, default_data_dir, load_or_create_config};
 use klip_core::model::{ClipKind, NewClipInput};
 use klip_core::privacy::{has_sensitive_marker, is_ignored_app};
 use klip_core::storage::{ClipStore, sha256_hex};
@@ -149,7 +150,7 @@ fn start_sync_loop(app: AppHandle, state: Arc<AppState>) {
                 let guard = state.config.lock().ok();
                 guard
                     .and_then(|c| c.sync.as_ref().map(|s| s.auto_sync_secs.max(5)))
-                    .unwrap_or(30)
+                    .unwrap_or(DEFAULT_AUTO_SYNC_SECS)
             };
             let enabled = state
                 .config
@@ -164,12 +165,18 @@ fn start_sync_loop(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
-fn setup_tray(app: &AppHandle, state: Arc<AppState>, visible: bool) -> tauri::Result<()> {
+fn setup_tray(
+    app: &AppHandle,
+    state: Arc<AppState>,
+    updater_state: Arc<updater::UpdaterState>,
+    visible: bool,
+) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("show", "Open Klip").build(app)?;
     let sync_item = MenuItemBuilder::with_id("sync", "Sync R2 Now").build(app)?;
+    let update_item = MenuItemBuilder::with_id("check-updates", "Check for Updates...").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
     let menu = MenuBuilder::new(app)
-        .items(&[&show_item, &sync_item, &quit_item])
+        .items(&[&show_item, &sync_item, &update_item, &quit_item])
         .build()?;
 
     let mut builder = TrayIconBuilder::with_id("klip-tray").menu(&menu).tooltip("Klip");
@@ -185,6 +192,16 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>, visible: bool) -> tauri::Re
                 let ah = app_handle.clone();
                 std::thread::spawn(move || {
                     let _ = commands::run_sync_cycle(&ah, &st);
+                });
+            }
+            "check-updates" => {
+                let st = state.clone();
+                let us = updater_state.clone();
+                let ah = app_handle.clone();
+                platform::show_main_panel(&ah, &st);
+                tauri::async_runtime::spawn(async move {
+                    let res = updater::check_updates(&ah, &us, false).await;
+                    let _ = ah.emit("klip://update-checked", res);
                 });
             }
             "quit" => app_handle.exit(0),
@@ -223,12 +240,16 @@ pub fn run() {
         last_sync_error: Mutex::new(None),
     });
 
+    let updater_state = Arc::new(updater::UpdaterState::new());
     let state_for_setup = state.clone();
+    let updater_for_setup = updater_state.clone();
     let state_for_shortcut = state.clone();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .manage(state)
+        .manage(updater_state)
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, _shortcut, event| {
@@ -258,13 +279,21 @@ pub fn run() {
             commands::get_sync_status,
             commands::setup_sync,
             commands::sync_now,
+            updater::get_update_status,
+            updater::check_for_update,
+            updater::install_update,
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             platform::setup_main_window(app.handle())?;
-            setup_tray(app.handle(), state_for_setup.clone(), show_tray_icon)?;
+            setup_tray(
+                app.handle(),
+                state_for_setup.clone(),
+                updater_for_setup.clone(),
+                show_tray_icon,
+            )?;
 
             if let Ok(shortcut) = hotkey_str.parse::<Shortcut>() {
                 let _ = app.global_shortcut().register(shortcut);
@@ -272,6 +301,7 @@ pub fn run() {
 
             start_clipboard_watcher(app.handle().clone(), state_for_setup.clone());
             start_sync_loop(app.handle().clone(), state_for_setup.clone());
+            updater::start_update_loop(app.handle().clone(), updater_for_setup);
             Ok(())
         })
         .run(tauri::generate_context!())

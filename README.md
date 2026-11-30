@@ -5,8 +5,8 @@ Raycast-style cross-platform clipboard manager (macOS + Windows) with local SQLi
 ## Architecture
 
 - `crates/klip-core`: Storage (`SQLite` + `FTS5`), image blob/thumbnail management, `Argon2id` + `XChaCha20-Poly1305` E2EE envelope, Cloudflare R2 / S3 sync via `rusty-s3`, privacy marker filtering, and read-only Maccy importer.
-- `crates/klip-cli`: Terminal CLI (`klip list`, `klip search`, `klip copy`, `klip import-maccy`, `klip sync`).
-- `apps/desktop`: Tauri v2 + SolidJS Split-Pane floating panel (`NSPanel` on macOS for fullscreen overlay + non-activating focus; `GetForegroundWindow` + `SendInput` auto-paste on Windows).
+- `crates/klip-cli`: Terminal CLI (`klip list`, `klip search`, `klip copy`, `klip import-maccy`, `klip sync`, `klip update`).
+- `apps/desktop`: Tauri v2 + SolidJS Split-Pane floating panel (`NSPanel` on macOS for fullscreen overlay + non-activating focus; `GetForegroundWindow` + `SendInput` auto-paste on Windows; signed auto-updates via GitHub Releases).
 
 ## Default Shortcuts
 
@@ -33,11 +33,15 @@ klip import-maccy
 # Configure paste & retention limits (count | days | both | unlimited)
 klip config --paste-on-enter true --retention both --max-items 10000 --max-days 90
 
-# Configure Cloudflare R2 E2EE sync (prompts for R2 Secret + E2EE Passphrase)
+# Configure Cloudflare R2 E2EE sync (prompts for R2 Secret + E2EE Passphrase; default interval: 300s / 5 min)
 klip sync setup \
   --endpoint https://<account-id>.r2.cloudflarestorage.com \
   --bucket clip-sync \
   --access-key-id <ACCESS_KEY_ID>
+
+# Check for or install CLI updates from GitHub Releases
+klip update --check
+klip update
 
 # Run desktop app in dev/local mode
 just dev-desktop

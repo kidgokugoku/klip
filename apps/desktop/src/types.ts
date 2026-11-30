@@ -72,3 +72,15 @@ export interface AppSettings {
 }
 
 export type FilterValue = "all" | "pinned" | ClipKind;
+
+export interface UpdateStatus {
+  currentVersion: string;
+  checking: boolean;
+  available: boolean;
+  version?: string | null;
+  notes?: string | null;
+  downloading: boolean;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  error?: string | null;
+}

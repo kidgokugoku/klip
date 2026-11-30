@@ -9,7 +9,18 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure GitHub Release Exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
+
   release:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -56,23 +67,86 @@ jobs:
 
       - name: Build Desktop App
         working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bunx tauri build --target ${{ matrix.target }}
 
       - name: Collect Desktop Bundles (macOS)
         if: runner.os == 'macOS'
         run: |
           cp target/${{ matrix.target }}/release/bundle/dmg/*.dmg dist-release/
+          cp target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz dist-release/
+          cp target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig dist-release/
 
       - name: Collect Desktop Bundles (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Get-ChildItem target/${{ matrix.target }}/release/bundle/nsis/*.exe | Copy-Item -Destination dist-release/
+          Get-ChildItem target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig | Copy-Item -Destination dist-release/
           Get-ChildItem target/${{ matrix.target }}/release/bundle/msi/*.msi | Copy-Item -Destination dist-release/
+          Get-ChildItem target/${{ matrix.target }}/release/bundle/msi/*.msi.sig | Copy-Item -Destination dist-release/
 
       - name: Upload Release Assets
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --generate-notes || true
           gh release upload "${{ github.ref_name }}" dist-release/* --clobber
+
+  publish-updater:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate and Upload latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p sigs
+          gh release download "$TAG_NAME" --repo "$REPO" -p "*.sig" -D sigs
+          gh release view "$TAG_NAME" --repo "$REPO" --json assets,body > release.json
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("v")
+          release = json.loads(pathlib.Path("release.json").read_text())
+          assets = {a["name"]: a["url"] for a in release["assets"]}
+
+          def find_platform(suffix):
+              bundles = [n for n in assets if n.endswith(suffix) and not n.endswith(".sig")]
+              if len(bundles) != 1:
+                  raise SystemExit(f"expected 1 asset ending with {suffix}, found {bundles}")
+              name = bundles[0]
+              sig_path = pathlib.Path("sigs") / f"{name}.sig"
+              if not sig_path.is_file():
+                  raise SystemExit(f"missing signature file: {sig_path}")
+              sig = sig_path.read_text().strip()
+              if not sig:
+                  raise SystemExit(f"empty signature file: {sig_path}")
+              return {"url": assets[name], "signature": sig}
+
+          darwin = find_platform(".app.tar.gz")
+          win_nsis = find_platform(".exe")
+          win_msi = find_platform(".msi")
+
+          manifest = {
+              "version": version,
+              "notes": release.get("body") or "",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {
+                  "darwin-aarch64": darwin,
+                  "windows-x86_64-nsis": win_nsis,
+                  "windows-x86_64-msi": win_msi,
+                  "windows-x86_64": win_nsis,
+              },
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+          gh release upload "$TAG_NAME" latest.json --repo "$REPO" --clobber

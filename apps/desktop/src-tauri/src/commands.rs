@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData, common::RustImage};
-use klip_core::config::{Config, RetentionMode, SyncConfig, save_config};
+use klip_core::config::{
+    Config, DEFAULT_AUTO_SYNC_SECS, RetentionMode, SyncConfig, save_config,
+};
 use klip_core::crypto;
 use klip_core::model::{ClipDetail, ClipItem, ClipKind, ClipQuery, SyncReport};
 use klip_core::storage::ClipStore;
@@ -301,7 +303,11 @@ pub fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatusInfo
             .sync
             .as_ref()
             .is_some_and(|s| s.derived_key_b64.as_ref().is_some_and(|k| !k.is_empty())),
-        auto_sync_secs: cfg.sync.as_ref().map(|s| s.auto_sync_secs).unwrap_or(30),
+        auto_sync_secs: cfg
+            .sync
+            .as_ref()
+            .map(|s| s.auto_sync_secs)
+            .unwrap_or(DEFAULT_AUTO_SYNC_SECS),
         push_latest_to_clipboard: cfg
             .sync
             .as_ref()

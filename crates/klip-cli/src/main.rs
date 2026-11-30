@@ -1,3 +1,5 @@
+mod update;
+
 use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
 
@@ -5,7 +7,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData, common::RustImage};
 use klip_core::config::{
-    RetentionMode, SyncConfig, default_data_dir, load_or_create_config, save_config,
+    DEFAULT_AUTO_SYNC_SECS, RetentionMode, SyncConfig, default_data_dir, load_or_create_config,
+    save_config,
 };
 use klip_core::crypto;
 use klip_core::maccy::import_from_maccy;
@@ -74,6 +77,15 @@ enum Command {
     },
     /// Prune expired/excess unpinned items using current retention settings
     Prune,
+    /// Check for and install CLI updates from GitHub Releases
+    Update {
+        /// Only check whether a newer version is available
+        #[arg(long)]
+        check: bool,
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Show data directory, stats, and config summary
     Info,
 }
@@ -111,7 +123,7 @@ enum SyncCmd {
         prefix: String,
         #[arg(long)]
         access_key_id: String,
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = DEFAULT_AUTO_SYNC_SECS)]
         auto_sync_secs: u64,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         push_latest_to_clipboard: bool,
@@ -327,6 +339,9 @@ fn main() -> Result<()> {
         Command::Prune => {
             let pruned = store.prune(cfg.retention_mode, cfg.max_history_items, cfg.max_history_days)?;
             println!("pruned {pruned} unpinned items");
+        }
+        Command::Update { check, yes } => {
+            update::run_update(check, yes)?;
         }
         Command::Info => {
             let (total, pending) = store.stats()?;

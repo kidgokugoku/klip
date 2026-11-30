@@ -25,6 +25,7 @@ import type {
   RetentionMode,
   SyncReport,
   SyncStatusInfo,
+  UpdateStatus,
 } from "./types";
 
 const isMac = navigator.platform.toLowerCase().includes("mac");
@@ -46,6 +47,7 @@ export function App() {
     "general",
   );
   const [syncStatus, setSyncStatus] = createSignal<SyncStatusInfo | null>(null);
+  const [updateStatus, setUpdateStatus] = createSignal<UpdateStatus | null>(null);
   const [statusFlash, setStatusFlash] = createSignal<string | null>(null);
 
   // General settings signals
@@ -69,7 +71,7 @@ export function App() {
   const [accessKeyId, setAccessKeyId] = createSignal("");
   const [secretAccessKey, setSecretAccessKey] = createSignal("");
   const [passphrase, setPassphrase] = createSignal("");
-  const [autoSyncSecs, setAutoSyncSecs] = createSignal(30);
+  const [autoSyncSecs, setAutoSyncSecs] = createSignal(300);
   const [pushLatest, setPushLatest] = createSignal(true);
   const [busy, setBusy] = createSignal(false);
 
@@ -250,6 +252,30 @@ export function App() {
     }
   }
 
+  async function handleCheckUpdate() {
+    setActionsOpen(false);
+    try {
+      const res = await invoke<UpdateStatus>("check_for_update");
+      setUpdateStatus(res);
+      if (!res.available) {
+        flash(`Up to date (v${res.currentVersion})`);
+      } else if (res.version) {
+        flash(`Update v${res.version} available`);
+      }
+    } catch (e) {
+      flash(String(e));
+    }
+  }
+
+  async function handleInstallUpdate() {
+    setActionsOpen(false);
+    try {
+      await invoke("install_update");
+    } catch (e) {
+      flash(String(e));
+    }
+  }
+
   async function handleSaveGeneral(e: SubmitEvent) {
     e.preventDefault();
     setBusy(true);
@@ -388,6 +414,7 @@ export function App() {
     void refreshItems(false);
     void refreshSettings();
     void refreshSyncStatus();
+    void invoke<UpdateStatus>("get_update_status").then(setUpdateStatus);
 
     const unlistenShown = listen("klip://shown", () => {
       setActionsOpen(false);
@@ -407,11 +434,34 @@ export function App() {
       void refreshSyncStatus();
     });
 
+    const unlistenUpdateStatus = listen<UpdateStatus>(
+      "klip://update-status",
+      (e) => {
+        setUpdateStatus(e.payload);
+      },
+    );
+
+    const unlistenUpdateChecked = listen<{ Ok?: UpdateStatus; Err?: string }>(
+      "klip://update-checked",
+      (e) => {
+        if (e.payload?.Ok) {
+          setUpdateStatus(e.payload.Ok);
+          if (!e.payload.Ok.available) {
+            flash(`Up to date (v${e.payload.Ok.currentVersion})`);
+          }
+        } else if (e.payload?.Err) {
+          flash(e.payload.Err);
+        }
+      },
+    );
+
     window.addEventListener("keydown", handleKeyDown);
     onCleanup(() => {
       window.removeEventListener("keydown", handleKeyDown);
       void unlistenShown.then((fn) => fn());
       void unlistenUpdated.then((fn) => fn());
+      void unlistenUpdateStatus.then((fn) => fn());
+      void unlistenUpdateChecked.then((fn) => fn());
     });
   });
 
@@ -429,6 +479,22 @@ export function App() {
   const daysEnabled = createMemo(
     () => retentionMode() === "days" || retentionMode() === "both",
   );
+
+  const updateLabel = createMemo(() => {
+    const u = updateStatus();
+    if (!u || !u.available) return null;
+    if (u.downloading) {
+      if (u.totalBytes && u.totalBytes > 0) {
+        const pct = Math.min(
+          100,
+          Math.round((u.downloadedBytes / u.totalBytes) * 100),
+        );
+        return `Updating ${pct}%`;
+      }
+      return "Updating...";
+    }
+    return `Update v${u.version}`;
+  });
 
   const footerCountLabel = createMemo(() => {
     const total = syncStatus()?.totalItems ?? items().length;
@@ -625,6 +691,18 @@ export function App() {
       <div class="footer">
         <div class="footer-left">
           <span>{statusFlash() ?? footerCountLabel()}</span>
+          <Show when={updateLabel()}>
+            {(label) => (
+              <button
+                class="update-pill"
+                type="button"
+                disabled={Boolean(updateStatus()?.downloading)}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {label()}
+              </button>
+            )}
+          </Show>
         </div>
         <div class="footer-actions">
           <button
@@ -690,6 +768,27 @@ export function App() {
             >
               <span>Sync R2 Now</span>
             </button>
+            <Show
+              when={updateStatus()?.available}
+              fallback={
+                <button
+                  class="menu-item"
+                  type="button"
+                  onClick={() => void handleCheckUpdate()}
+                >
+                  <span>Check for Updates...</span>
+                </button>
+              }
+            >
+              <button
+                class="menu-item"
+                type="button"
+                disabled={Boolean(updateStatus()?.downloading)}
+                onClick={() => void handleInstallUpdate()}
+              >
+                <span>{updateLabel()}</span>
+              </button>
+            </Show>
             <button
               class="menu-item"
               type="button"
@@ -830,7 +929,35 @@ export function App() {
                 </div>
 
                 <div class="modal-footer">
-                  <span />
+                  <div class="version-row">
+                    <span>v{updateStatus()?.currentVersion ?? "0.1.4"}</span>
+                    <Show
+                      when={updateStatus()?.available}
+                      fallback={
+                        <button
+                          class="btn"
+                          type="button"
+                          disabled={Boolean(updateStatus()?.checking)}
+                          onClick={() => void handleCheckUpdate()}
+                        >
+                          {updateStatus()?.checking
+                            ? "Checking..."
+                            : "Check for Updates"}
+                        </button>
+                      }
+                    >
+                      <button
+                        class="btn primary"
+                        type="button"
+                        disabled={Boolean(updateStatus()?.downloading)}
+                        onClick={() => void handleInstallUpdate()}
+                      >
+                        {updateStatus()?.downloading
+                          ? updateLabel()
+                          : `Update v${updateStatus()?.version}`}
+                      </button>
+                    </Show>
+                  </div>
                   <div style={{ display: "flex", gap: "8px" }}>
                     <button
                       class="btn"

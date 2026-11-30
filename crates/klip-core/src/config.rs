@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
 
+pub const DEFAULT_AUTO_SYNC_SECS: u64 = 300;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to resolve application data directory")]
