@@ -88,6 +88,7 @@ impl ClipStore {
                 first_copied_at INTEGER NOT NULL,
                 last_copied_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
+                last_used_at INTEGER,
                 deleted_at INTEGER,
                 blob_path TEXT,
                 thumb_path TEXT
@@ -124,7 +125,19 @@ impl ClipStore {
             );
             "#,
         )?;
+
+        if !self.has_column("clips", "last_used_at")? {
+            self.conn
+                .execute("ALTER TABLE clips ADD COLUMN last_used_at INTEGER", [])?;
+        }
         Ok(())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM pragma_table_info(?1) WHERE name = ?2")?;
+        Ok(stmt.exists(params![table, column])?)
     }
 
     pub fn now_ms() -> i64 {
@@ -387,7 +400,7 @@ impl ClipStore {
                    c.source_app, c.source_device, c.char_count, c.word_count,
                    c.image_width, c.image_height, c.byte_size, c.copy_count,
                    c.pinned, c.first_copied_at, c.last_copied_at, c.updated_at,
-                   c.deleted_at, c.thumb_path, c.blob_path
+                   c.last_used_at, c.deleted_at, c.thumb_path, c.blob_path
             FROM clips c
             "#,
         );
@@ -412,7 +425,9 @@ impl ClipStore {
             sql.push_str(" AND c.pinned = 1 ");
         }
 
-        sql.push_str(" ORDER BY c.pinned DESC, c.last_copied_at DESC LIMIT ? OFFSET ? ");
+        sql.push_str(
+            " ORDER BY c.pinned DESC, COALESCE(c.last_used_at, c.last_copied_at) DESC, c.last_copied_at DESC LIMIT ? OFFSET ? ",
+        );
         args.push(limit.into());
         args.push(offset.into());
 
@@ -432,14 +447,14 @@ impl ClipStore {
                    source_app, source_device, char_count, word_count,
                    image_width, image_height, byte_size, copy_count,
                    pinned, first_copied_at, last_copied_at, updated_at,
-                   deleted_at, thumb_path, blob_path, text_content
+                   last_used_at, deleted_at, thumb_path, blob_path, text_content
             FROM clips WHERE id = ?1 AND deleted_at IS NULL
             "#,
         )?;
         let row = stmt
             .query_row(params![id], |r| {
                 let item = row_to_clip_item(r)?;
-                let text_content: Option<String> = r.get(21)?;
+                let text_content: Option<String> = r.get(22)?;
                 Ok((item, text_content))
             })
             .optional()?;
@@ -485,18 +500,29 @@ impl ClipStore {
                    source_app, source_device, char_count, word_count,
                    image_width, image_height, byte_size, copy_count,
                    pinned, first_copied_at, last_copied_at, updated_at,
-                   deleted_at, thumb_path, blob_path, text_content
+                   last_used_at, deleted_at, thumb_path, blob_path, text_content
             FROM clips WHERE id = ?1 AND deleted_at IS NULL
             "#,
         )?;
         let res = stmt
             .query_row(params![id], |r| {
                 let item = row_to_clip_item(r)?;
-                let text_content: Option<String> = r.get(21)?;
+                let text_content: Option<String> = r.get(22)?;
                 Ok((item, text_content))
             })
             .optional()?;
         Ok(res)
+    }
+
+    /// Records that the user pasted/copied this item, so the list can float it
+    /// to the top. Deliberately leaves `updated_at` alone: it is the
+    /// conflict-resolution clock for synced pin/delete operations.
+    pub fn mark_used(&self, id: &str) -> Result<bool, StorageError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET last_used_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, Self::now_ms()],
+        )?;
+        Ok(updated > 0)
     }
 
     pub fn toggle_pin(
@@ -871,6 +897,7 @@ impl ClipStore {
                     first_copied_at = ?11,
                     last_copied_at = ?12,
                     updated_at = ?13,
+                    last_used_at = NULL,
                     deleted_at = NULL,
                     blob_path = COALESCE(?14, blob_path),
                     thumb_path = COALESCE(?15, thumb_path)
@@ -1008,9 +1035,10 @@ fn row_to_clip_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
         first_copied_at: r.get(15)?,
         last_copied_at: r.get(16)?,
         updated_at: r.get(17)?,
-        deleted_at: r.get(18)?,
-        thumb_path: r.get(19)?,
-        blob_path: r.get(20)?,
+        last_used_at: r.get(18)?,
+        deleted_at: r.get(19)?,
+        thumb_path: r.get(20)?,
+        blob_path: r.get(21)?,
     })
 }
 
@@ -1115,6 +1143,76 @@ mod tests {
         assert!(store.toggle_pin(&item1.id, "dev1", "mac", true).unwrap().unwrap());
         let cleared = store.clear_unpinned("dev1", "mac", true).unwrap();
         assert_eq!(cleared, 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_used_floats_items_to_top() {
+        let dir = temp_dir("usage");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let mut ids = Vec::new();
+        for (text, ts) in [("alpha", 1_000), ("beta", 2_000), ("gamma", 3_000)] {
+            ids.push(
+                store
+                    .capture_local(
+                        NewClipInput {
+                            kind: ClipKind::Text,
+                            text: Some(text.into()),
+                            png_bytes: None,
+                            source_app: None,
+                            copied_at_ms: Some(ts),
+                            pinned: false,
+                            copy_count: None,
+                        },
+                        "dev1",
+                        "mac",
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .id,
+            );
+        }
+
+        let ordered = store.query_items(&ClipQuery::default()).unwrap();
+        assert_eq!(ordered[0].title, "gamma");
+
+        assert!(store.mark_used(&ids[0]).unwrap());
+        let ordered = store.query_items(&ClipQuery::default()).unwrap();
+        assert_eq!(ordered[0].title, "alpha");
+        assert!(ordered[0].last_used_at.is_some());
+
+        // Sequential paste walks the same order one row at a time.
+        let second = store
+            .query_items(&ClipQuery {
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].title, "gamma");
+
+        // A fresh copy of the same content is a new copy, so usage recency resets.
+        store
+            .capture_local(
+                NewClipInput {
+                    kind: ClipKind::Text,
+                    text: Some("alpha".into()),
+                    png_bytes: None,
+                    source_app: None,
+                    copied_at_ms: Some(4_000),
+                    pinned: false,
+                    copy_count: None,
+                },
+                "dev1",
+                "mac",
+                false,
+            )
+            .unwrap();
+        let refreshed = store.get_by_id(&ids[0]).unwrap().unwrap().0;
+        assert!(refreshed.last_used_at.is_none());
 
         let _ = fs::remove_dir_all(dir);
     }

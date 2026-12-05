@@ -12,6 +12,7 @@ Raycast-style cross-platform clipboard manager (macOS + Windows) with local SQLi
 
 - **macOS global toggle**: `Control+Space`
 - **Windows global toggle**: `Alt+\`` (`Alt+Backquote`)
+- **Sequential paste**: `Command+Shift+V` (macOS) / `Control+Shift+V` (Windows, configurable in Settings). Each press pastes the next item in the current list order (top to bottom) into the active app and advances a cursor; it does not reorder the list. Copying something new resets the cursor. A normal paste still refreshes the item's use time and floats it to the top.
 - **In-panel**:
   - `Enter`: Paste to previously active window (configurable to copy-only in Settings)
   - `Cmd/Ctrl+Enter`: Copy without pasting (or paste when `paste_on_enter` is off)

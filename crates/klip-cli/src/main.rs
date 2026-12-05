@@ -209,6 +209,7 @@ fn main() -> Result<()> {
                     ctx.set_text(text).map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
             }
+            store.mark_used(&id)?;
             println!("copied {} ({})", item.id, item.kind.as_str());
         }
         Command::ImportMaccy { path, sync } => {
@@ -349,6 +350,8 @@ fn main() -> Result<()> {
             println!("device: {} ({})", cfg.device_name, cfg.device_id);
             println!("hotkey_macos: {}", cfg.hotkey_macos);
             println!("hotkey_windows: {}", cfg.hotkey_windows);
+            println!("sequential_hotkey_macos: {}", cfg.sequential_hotkey_macos);
+            println!("sequential_hotkey_windows: {}", cfg.sequential_hotkey_windows);
             println!("paste_on_enter: {}", cfg.paste_on_enter);
             println!("show_tray_icon: {}", cfg.show_tray_icon);
             println!(

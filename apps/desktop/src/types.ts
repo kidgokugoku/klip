@@ -19,6 +19,7 @@ export interface ClipItem {
   firstCopiedAt: number;
   lastCopiedAt: number;
   updatedAt: number;
+  lastUsedAt?: number | null;
   deletedAt?: number | null;
   thumbPath?: string | null;
   blobPath?: string | null;
@@ -68,6 +69,7 @@ export interface AppSettings {
   maxHistoryDays: number;
   maxImageMb: number;
   hotkey: string;
+  sequentialHotkey: string;
   ignoredApps: string[];
 }
 

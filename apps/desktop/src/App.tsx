@@ -61,6 +61,9 @@ export function App() {
   const [hotkey, setHotkey] = createSignal(
     isMac ? "Control+Space" : "Alt+Backquote",
   );
+  const [sequentialHotkey, setSequentialHotkey] = createSignal(
+    isMac ? "Command+Shift+V" : "Control+Shift+V",
+  );
   const [ignoredAppsText, setIgnoredAppsText] = createSignal("");
 
   // Sync form signals
@@ -155,6 +158,7 @@ export function App() {
     setMaxHistoryDays(s.maxHistoryDays);
     setMaxImageMb(s.maxImageMb);
     setHotkey(s.hotkey);
+    setSequentialHotkey(s.sequentialHotkey);
     setIgnoredAppsText(s.ignoredApps.join(", "));
   }
 
@@ -207,6 +211,15 @@ export function App() {
     setActionsOpen(false);
     try {
       await invoke("copy_item", { id: item.id, pasteAfter });
+    } catch (e) {
+      flash(String(e));
+    }
+  }
+
+  async function handleSequentialPaste() {
+    setActionsOpen(false);
+    try {
+      await invoke("sequential_paste");
     } catch (e) {
       flash(String(e));
     }
@@ -293,6 +306,7 @@ export function App() {
           maxHistoryDays: Math.max(1, Number(maxHistoryDays()) || 90),
           maxImageMb: Math.max(1, Number(maxImageMb()) || 5),
           hotkey: hotkey().trim(),
+          sequentialHotkey: sequentialHotkey().trim(),
           ignoredApps,
         },
       });
@@ -434,6 +448,10 @@ export function App() {
       void refreshSyncStatus();
     });
 
+    const unlistenFlash = listen<string>("klip://flash", (e) => {
+      flash(e.payload);
+    });
+
     const unlistenUpdateStatus = listen<UpdateStatus>(
       "klip://update-status",
       (e) => {
@@ -460,6 +478,7 @@ export function App() {
       window.removeEventListener("keydown", handleKeyDown);
       void unlistenShown.then((fn) => fn());
       void unlistenUpdated.then((fn) => fn());
+      void unlistenFlash.then((fn) => fn());
       void unlistenUpdateStatus.then((fn) => fn());
       void unlistenUpdateChecked.then((fn) => fn());
     });
@@ -585,7 +604,9 @@ export function App() {
                         <Pin size={11} />
                       </span>
                     </Show>
-                    <span>{formatRelativeTime(item.lastCopiedAt)}</span>
+                    <span>
+                      {formatRelativeTime(item.lastUsedAt ?? item.lastCopiedAt)}
+                    </span>
                   </div>
                 </div>
               )}
@@ -676,9 +697,10 @@ export function App() {
                     <span class="meta-val">{item().copyCount}</span>
                   </div>
                   <div class="meta-row">
-                    <span class="meta-key">Last copied</span>
+                    <span class="meta-key">Last used</span>
                     <span class="meta-val">
-                      {formatFullTime(item().lastCopiedAt)} · {item().sourceDevice}
+                      {formatFullTime(item().lastUsedAt ?? item().lastCopiedAt)} ·{" "}
+                      {item().sourceDevice}
                     </span>
                   </div>
                 </div>
@@ -743,6 +765,14 @@ export function App() {
             >
               <span>Copy to Clipboard</span>
               <kbd>{pasteOnEnter() ? `${MOD_KEY}↵` : "↵"}</kbd>
+            </button>
+            <button
+              class="menu-item"
+              type="button"
+              onClick={() => void handleSequentialPaste()}
+            >
+              <span>Paste in Order</span>
+              <kbd>{MOD_KEY}⇧V</kbd>
             </button>
             <button
               class="menu-item"
@@ -876,6 +906,15 @@ export function App() {
                       onInput={(e) => setMaxImageMb(Number(e.currentTarget.value))}
                     />
                   </div>
+                </div>
+
+                <div class="field">
+                  <label>Sequential Paste Hotkey</label>
+                  <input
+                    value={sequentialHotkey()}
+                    onInput={(e) => setSequentialHotkey(e.currentTarget.value)}
+                    required
+                  />
                 </div>
 
                 <div class="field">

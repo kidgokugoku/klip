@@ -407,6 +407,10 @@ pub fn hide_main_panel(app: &AppHandle) {
     imp::hide_main_panel(app);
 }
 
+pub fn is_panel_visible(app: &AppHandle) -> bool {
+    imp::is_panel_visible(app)
+}
+
 pub fn active_app_name() -> Option<String> {
     imp::active_app_name()
 }

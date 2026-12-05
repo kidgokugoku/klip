@@ -10,7 +10,7 @@ use klip_core::model::{ClipDetail, ClipItem, ClipKind, ClipQuery, SyncReport};
 use klip_core::storage::ClipStore;
 use klip_core::sync::S3SyncClient;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::platform::{self, PreviousFocus};
@@ -24,6 +24,8 @@ pub struct AppState {
     /// ignores our own echoes / remote-applied updates without uploading duplicates.
     pub suppress_hash: Mutex<Option<String>>,
     pub last_sync_error: Mutex<Option<String>>,
+    /// Row offset in the current list for the sequential-paste hotkey.
+    pub sequential_index: Mutex<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,6 +73,7 @@ pub struct AppSettings {
     pub max_history_days: u32,
     pub max_image_mb: usize,
     pub hotkey: String,
+    pub sequential_hotkey: String,
     pub ignored_apps: Vec<String>,
 }
 
@@ -80,6 +83,11 @@ fn settings_from_config(cfg: &Config) -> AppSettings {
     #[cfg(not(target_os = "macos"))]
     let hotkey = cfg.hotkey_windows.clone();
 
+    #[cfg(target_os = "macos")]
+    let sequential_hotkey = cfg.sequential_hotkey_macos.clone();
+    #[cfg(not(target_os = "macos"))]
+    let sequential_hotkey = cfg.sequential_hotkey_windows.clone();
+
     AppSettings {
         paste_on_enter: cfg.paste_on_enter,
         show_tray_icon: cfg.show_tray_icon,
@@ -88,6 +96,7 @@ fn settings_from_config(cfg: &Config) -> AppSettings {
         max_history_days: cfg.max_history_days,
         max_image_mb: (cfg.max_image_bytes / (1024 * 1024)).max(1),
         hotkey,
+        sequential_hotkey,
         ignored_apps: cfg.ignored_apps.clone(),
     }
 }
@@ -108,14 +117,32 @@ pub fn update_settings(
     let new_shortcut = new_hotkey
         .parse::<Shortcut>()
         .map_err(|e| format!("invalid hotkey '{new_hotkey}': {e}"))?;
+    let new_sequential_hotkey = settings.sequential_hotkey.trim().to_string();
+    let new_sequential_shortcut = new_sequential_hotkey
+        .parse::<Shortcut>()
+        .map_err(|e| format!("invalid sequential hotkey '{new_sequential_hotkey}': {e}"))?;
+    if new_shortcut == new_sequential_shortcut {
+        return Err("toggle and sequential paste hotkeys must be different".into());
+    }
 
-    let (old_hotkey, retention_mode, max_items, max_days, updated) = {
+    let (old_hotkey, old_sequential_hotkey, retention_mode, max_items, max_days, updated) = {
         let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
 
         #[cfg(target_os = "macos")]
         let old_hotkey = std::mem::replace(&mut cfg.hotkey_macos, new_hotkey.clone());
         #[cfg(not(target_os = "macos"))]
         let old_hotkey = std::mem::replace(&mut cfg.hotkey_windows, new_hotkey.clone());
+
+        #[cfg(target_os = "macos")]
+        let old_sequential_hotkey = std::mem::replace(
+            &mut cfg.sequential_hotkey_macos,
+            new_sequential_hotkey.clone(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let old_sequential_hotkey = std::mem::replace(
+            &mut cfg.sequential_hotkey_windows,
+            new_sequential_hotkey.clone(),
+        );
 
         cfg.paste_on_enter = settings.paste_on_enter;
         cfg.show_tray_icon = settings.show_tray_icon;
@@ -133,6 +160,7 @@ pub fn update_settings(
         save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
         (
             old_hotkey,
+            old_sequential_hotkey,
             cfg.retention_mode,
             cfg.max_history_items,
             cfg.max_history_days,
@@ -153,12 +181,23 @@ pub fn update_settings(
             .map_err(|e| format!("failed to register hotkey '{new_hotkey}': {e}"))?;
     }
 
+    if old_sequential_hotkey != new_sequential_hotkey {
+        let gs = app.global_shortcut();
+        if let Ok(old_sc) = old_sequential_hotkey.parse::<Shortcut>() {
+            let _ = gs.unregister(old_sc);
+        }
+        gs.register(new_sequential_shortcut).map_err(|e| {
+            format!("failed to register sequential hotkey '{new_sequential_hotkey}': {e}")
+        })?;
+    }
+
     {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
         store
             .prune(retention_mode, max_items, max_days)
             .map_err(|e| e.to_string())?;
     }
+    reset_sequential_index(state.inner());
     let _ = app.emit("klip://updated", ());
     Ok(updated)
 }
@@ -190,34 +229,17 @@ pub fn copy_item(
 ) -> Result<(), String> {
     let (item, text_content, image_bytes) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let Some((item, text_content)) = store.get_by_id(&id).map_err(|e| e.to_string())? else {
-            return Err(format!("item not found: {id}"));
-        };
-        let image_bytes = if item.kind == ClipKind::Image {
-            store.read_image_bytes(&item).map_err(|e| e.to_string())?
-        } else {
-            None
-        };
-        (item, text_content, image_bytes)
+        load_item_for_paste(&store, &id)?
     };
 
-    {
-        let mut guard = state.suppress_hash.lock().map_err(|e| e.to_string())?;
-        *guard = Some(item.content_hash.clone());
-    }
+    write_item_to_clipboard(state.inner(), &item, text_content, image_bytes)?;
 
-    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
-    match item.kind {
-        ClipKind::Image => {
-            let bytes = image_bytes.ok_or_else(|| "image blob missing on disk".to_string())?;
-            let img = RustImageData::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            ctx.set_image(img).map_err(|e| e.to_string())?;
-        }
-        _ => {
-            let text = text_content.unwrap_or_else(|| item.title.clone());
-            ctx.set_text(text).map_err(|e| e.to_string())?;
-        }
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.mark_used(&id).map_err(|e| e.to_string())?;
     }
+    reset_sequential_index(state.inner());
+    let _ = app.emit("klip://updated", ());
 
     if paste_after {
         if !platform::ensure_accessibility(true) {
@@ -243,6 +265,133 @@ pub fn copy_item(
     Ok(())
 }
 
+pub(crate) fn reset_sequential_index(state: &AppState) {
+    if let Ok(mut index) = state.sequential_index.lock() {
+        *index = 0;
+    }
+}
+
+fn load_item_for_paste(
+    store: &ClipStore,
+    id: &str,
+) -> Result<(ClipItem, Option<String>, Option<Vec<u8>>), String> {
+    let Some((item, text_content)) = store.get_by_id(id).map_err(|e| e.to_string())? else {
+        return Err(format!("item not found: {id}"));
+    };
+    let image_bytes = if item.kind == ClipKind::Image {
+        store.read_image_bytes(&item).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    Ok((item, text_content, image_bytes))
+}
+
+fn write_item_to_clipboard(
+    state: &Arc<AppState>,
+    item: &ClipItem,
+    text_content: Option<String>,
+    image_bytes: Option<Vec<u8>>,
+) -> Result<(), String> {
+    {
+        let mut guard = state.suppress_hash.lock().map_err(|e| e.to_string())?;
+        *guard = Some(item.content_hash.clone());
+    }
+
+    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
+    match item.kind {
+        ClipKind::Image => {
+            let bytes = image_bytes.ok_or_else(|| "image blob missing on disk".to_string())?;
+            let img = RustImageData::from_bytes(&bytes).map_err(|e| e.to_string())?;
+            ctx.set_image(img).map_err(|e| e.to_string())?;
+        }
+        _ => {
+            let text = text_content.unwrap_or_else(|| item.title.clone());
+            ctx.set_text(text).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sequential_paste(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    sequential_paste_impl(&app, state.inner())
+}
+
+pub fn handle_sequential_hotkey(app: &AppHandle) {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    if let Err(msg) = sequential_paste_impl(app, &state) {
+        platform::show_main_panel(app, &state);
+        let _ = app.emit("klip://flash", msg);
+    }
+}
+
+fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
+    let index = *state
+        .sequential_index
+        .lock()
+        .map_err(|e| e.to_string())?;
+
+    let next = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store
+            .query_items(&ClipQuery {
+                limit: Some(1),
+                offset: Some(index),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .next()
+    };
+    let Some(next) = next else {
+        reset_sequential_index(state);
+        return Err("End of clipboard history".into());
+    };
+
+    let (item, text_content, image_bytes) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        load_item_for_paste(&store, &next.id)?
+    };
+
+    if !platform::ensure_accessibility(true) {
+        return Err(
+            "Grant Accessibility permission to Klip in System Settings → Privacy & Security → Accessibility"
+                .into(),
+        );
+    }
+
+    write_item_to_clipboard(state, &item, text_content, image_bytes)?;
+
+    {
+        let mut cursor = state
+            .sequential_index
+            .lock()
+            .map_err(|e| e.to_string())?;
+        *cursor = index + 1;
+    }
+
+    let was_visible = platform::is_panel_visible(app);
+    let prev = if was_visible {
+        state
+            .previous_focus
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    } else {
+        None
+    };
+    if was_visible {
+        platform::hide_main_panel(app);
+    }
+    std::thread::spawn(move || {
+        platform::restore_focus_and_paste(prev);
+    });
+    Ok(())
+}
+
 #[tauri::command]
 pub fn toggle_pin(state: State<'_, Arc<AppState>>, id: String) -> Result<bool, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
@@ -251,6 +400,8 @@ pub fn toggle_pin(state: State<'_, Arc<AppState>>, id: String) -> Result<bool, S
         .toggle_pin(&id, &cfg.device_id, &cfg.device_name, cfg.sync.is_some())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("item not found: {id}"))?;
+    drop(store);
+    reset_sequential_index(state.inner());
     Ok(pinned)
 }
 
@@ -258,18 +409,24 @@ pub fn toggle_pin(state: State<'_, Arc<AppState>>, id: String) -> Result<bool, S
 pub fn delete_item(state: State<'_, Arc<AppState>>, id: String) -> Result<bool, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let mut store = state.store.lock().map_err(|e| e.to_string())?;
-    store
+    let deleted = store
         .delete_item(&id, &cfg.device_id, &cfg.device_name, cfg.sync.is_some())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop(store);
+    reset_sequential_index(state.inner());
+    Ok(deleted)
 }
 
 #[tauri::command]
 pub fn clear_unpinned(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let mut store = state.store.lock().map_err(|e| e.to_string())?;
-    store
+    let cleared = store
         .clear_unpinned(&cfg.device_id, &cfg.device_name, cfg.sync.is_some())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop(store);
+    reset_sequential_index(state.inner());
+    Ok(cleared)
 }
 
 #[tauri::command]
@@ -436,6 +593,7 @@ pub fn run_sync_cycle(app: &AppHandle, state: &Arc<AppState>) -> Result<SyncRepo
                 let _ = push_hash_to_clipboard(state, hash);
             }
             if rep.applied_items > 0 {
+                reset_sequential_index(state);
                 let _ = app.emit("klip://updated", ());
             }
             Ok(rep)

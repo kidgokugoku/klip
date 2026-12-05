@@ -50,6 +50,7 @@ pub struct ClipItem {
     pub first_copied_at: i64,
     pub last_copied_at: i64,
     pub updated_at: i64,
+    pub last_used_at: Option<i64>,
     pub deleted_at: Option<i64>,
     pub thumb_path: Option<String>,
     pub blob_path: Option<String>,

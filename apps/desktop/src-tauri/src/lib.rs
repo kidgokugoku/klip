@@ -14,7 +14,7 @@ use klip_core::model::{ClipKind, NewClipInput};
 use klip_core::privacy::{has_sensitive_marker, is_ignored_app};
 use klip_core::storage::{ClipStore, sha256_hex};
 use tauri::{
-    AppHandle, Emitter,
+    AppHandle, Emitter, Manager,
     menu::{MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
 };
@@ -112,7 +112,8 @@ impl ClipboardHandler for WatcherHandler {
             res
         };
 
-        if matches!(saved, Ok(Some(_))) {
+        if let Ok(Some(_)) = &saved {
+            commands::reset_sequential_index(&self.state);
             let _ = self.app.emit("klip://updated", ());
         }
     }
@@ -229,6 +230,11 @@ pub fn run() {
     #[cfg(not(target_os = "macos"))]
     let hotkey_str = config.hotkey_windows.clone();
 
+    #[cfg(target_os = "macos")]
+    let sequential_hotkey_str = config.sequential_hotkey_macos.clone();
+    #[cfg(not(target_os = "macos"))]
+    let sequential_hotkey_str = config.sequential_hotkey_windows.clone();
+
     let show_tray_icon = config.show_tray_icon;
 
     let state = Arc::new(AppState {
@@ -238,12 +244,12 @@ pub fn run() {
         previous_focus: Mutex::new(None),
         suppress_hash: Mutex::new(None),
         last_sync_error: Mutex::new(None),
+        sequential_index: Mutex::new(0),
     });
 
     let updater_state = Arc::new(updater::UpdaterState::new());
     let state_for_setup = state.clone();
     let updater_for_setup = updater_state.clone();
-    let state_for_shortcut = state.clone();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
@@ -252,9 +258,34 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(move |app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        platform::toggle_main_panel(app, &state_for_shortcut);
+                .with_handler(move |app, shortcut, event| {
+                    if event.state != ShortcutState::Pressed {
+                        return;
+                    }
+                    let state = app.state::<Arc<AppState>>().inner().clone();
+                    let (toggle_key, sequential_key) = {
+                        let Ok(cfg) = state.config.lock() else {
+                            return;
+                        };
+                        #[cfg(target_os = "macos")]
+                        {
+                            (
+                                cfg.hotkey_macos.clone(),
+                                cfg.sequential_hotkey_macos.clone(),
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            (
+                                cfg.hotkey_windows.clone(),
+                                cfg.sequential_hotkey_windows.clone(),
+                            )
+                        }
+                    };
+                    if toggle_key.parse::<Shortcut>().ok().as_ref() == Some(shortcut) {
+                        platform::toggle_main_panel(app, &state);
+                    } else if sequential_key.parse::<Shortcut>().ok().as_ref() == Some(shortcut) {
+                        commands::handle_sequential_hotkey(app);
                     }
                 })
                 .build(),
@@ -273,6 +304,7 @@ pub fn run() {
             commands::get_item_detail,
             commands::hide_panel,
             commands::copy_item,
+            commands::sequential_paste,
             commands::toggle_pin,
             commands::delete_item,
             commands::clear_unpinned,
@@ -296,6 +328,9 @@ pub fn run() {
             )?;
 
             if let Ok(shortcut) = hotkey_str.parse::<Shortcut>() {
+                let _ = app.global_shortcut().register(shortcut);
+            }
+            if let Ok(shortcut) = sequential_hotkey_str.parse::<Shortcut>() {
                 let _ = app.global_shortcut().register(shortcut);
             }
 
