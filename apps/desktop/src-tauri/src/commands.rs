@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData, common::RustImage};
@@ -25,6 +26,94 @@ pub struct AppState {
     pub last_sync_error: Mutex<Option<String>>,
     /// Row offset in the current list for the sequential-paste hotkey.
     pub sequential_index: Mutex<usize>,
+    /// FIFO channel to the serialized paste worker. Each job writes its own
+    /// clipboard content and only then posts the paste keystroke, so a rapid
+    /// sequential-paste burst queues back-to-back: every press pastes its own
+    /// item, in order, with no fixed delay between presses.
+    pub paste_tx: Sender<PasteJob>,
+    /// Serializes whole sync cycles (background loop vs manual sync).
+    /// Held across network phases instead of the store lock, which
+    /// `sync_now` now only takes for short snapshot/mutation phases.
+    pub sync_gate: Mutex<()>,
+}
+
+/// One serialized clipboard-write (+ optional paste) operation.
+pub struct PasteJob {
+    kind: ClipKind,
+    /// Resolved text for non-image kinds (falls back to the item title).
+    text: Option<String>,
+    image_bytes: Option<Vec<u8>>,
+    content_hash: String,
+    prev: Option<PreviousFocus>,
+    paste: bool,
+}
+
+fn paste_job_for(
+    item: &ClipItem,
+    text_content: Option<String>,
+    image_bytes: Option<Vec<u8>>,
+    prev: Option<PreviousFocus>,
+    paste: bool,
+) -> PasteJob {
+    let text = match item.kind {
+        ClipKind::Image => None,
+        _ => Some(text_content.unwrap_or_else(|| item.title.clone())),
+    };
+    PasteJob {
+        kind: item.kind,
+        text,
+        image_bytes,
+        content_hash: item.content_hash.clone(),
+        prev,
+        paste,
+    }
+}
+
+fn enqueue_paste(state: &Arc<AppState>, job: PasteJob) -> Result<(), String> {
+    state
+        .paste_tx
+        .send(job)
+        .map_err(|_| "paste worker unavailable".to_string())
+}
+
+/// Runs the single paste worker thread for the app's lifetime. Jobs execute
+/// strictly one at a time, in enqueue order: suppress-hash, clipboard write,
+/// then (for paste jobs) focus restore + synthetic paste keystroke.
+pub fn start_paste_worker(state: Arc<AppState>, rx: Receiver<PasteJob>) {
+    std::thread::spawn(move || {
+        for job in rx {
+            if let Err(e) = execute_paste_job(&state, job) {
+                eprintln!("[klip] paste job failed: {e}");
+            }
+        }
+    });
+}
+
+fn execute_paste_job(state: &Arc<AppState>, job: PasteJob) -> Result<(), String> {
+    {
+        let mut guard = state.suppress_hash.lock().map_err(|e| e.to_string())?;
+        *guard = Some(job.content_hash.clone());
+    }
+
+    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
+    match job.kind {
+        ClipKind::Image => {
+            let bytes = job
+                .image_bytes
+                .ok_or_else(|| "image blob missing on disk".to_string())?;
+            let img = RustImageData::from_bytes(&bytes).map_err(|e| e.to_string())?;
+            ctx.set_image(img).map_err(|e| e.to_string())?;
+        }
+        _ => {
+            let text = job.text.unwrap_or_default();
+            ctx.set_text(text).map_err(|e| e.to_string())?;
+        }
+    }
+
+    if job.paste {
+        platform::restore_focus_and_paste(job.prev);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -240,8 +329,6 @@ pub fn copy_item(
         load_item_for_paste(&store, &id)?
     };
 
-    write_item_to_clipboard(state.inner(), &item, text_content, image_bytes)?;
-
     {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         store.mark_used(&id).map_err(|e| e.to_string())?;
@@ -258,18 +345,19 @@ pub fn copy_item(
         }
     }
 
-    let prev = state
-        .previous_focus
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take());
+    let prev = state.previous_focus.lock().ok().and_then(|mut g| g.take());
     platform::hide_main_panel(&app);
 
-    if paste_after {
-        std::thread::spawn(move || {
-            platform::restore_focus_and_paste(prev);
-        });
-    }
+    // Clipboard write + optional paste run serialized on the paste worker, so
+    // this job cannot race a sequential-paste job's write/keystroke pairing.
+    let job = paste_job_for(
+        &item,
+        text_content,
+        image_bytes,
+        if paste_after { prev } else { None },
+        paste_after,
+    );
+    enqueue_paste(state.inner(), job)?;
     Ok(())
 }
 
@@ -294,37 +382,8 @@ fn load_item_for_paste(
     Ok((item, text_content, image_bytes))
 }
 
-fn write_item_to_clipboard(
-    state: &Arc<AppState>,
-    item: &ClipItem,
-    text_content: Option<String>,
-    image_bytes: Option<Vec<u8>>,
-) -> Result<(), String> {
-    {
-        let mut guard = state.suppress_hash.lock().map_err(|e| e.to_string())?;
-        *guard = Some(item.content_hash.clone());
-    }
-
-    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
-    match item.kind {
-        ClipKind::Image => {
-            let bytes = image_bytes.ok_or_else(|| "image blob missing on disk".to_string())?;
-            let img = RustImageData::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            ctx.set_image(img).map_err(|e| e.to_string())?;
-        }
-        _ => {
-            let text = text_content.unwrap_or_else(|| item.title.clone());
-            ctx.set_text(text).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
 #[tauri::command]
-pub fn sequential_paste(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
+pub fn sequential_paste(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     sequential_paste_impl(&app, state.inner())
 }
 
@@ -337,10 +396,12 @@ pub fn handle_sequential_hotkey(app: &AppHandle) {
 }
 
 fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
-    let index = *state
-        .sequential_index
-        .lock()
-        .map_err(|e| e.to_string())?;
+    // Claim the next slot atomically: hold sequential_index across lookup and
+    // enqueue so concurrent hotkey/command invocations can neither claim the
+    // same row nor enqueue out of order. Lock order index -> store is safe:
+    // every reset_sequential_index call site drops the store lock first.
+    let mut index_guard = state.sequential_index.lock().map_err(|e| e.to_string())?;
+    let index = *index_guard;
 
     let next = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -355,7 +416,7 @@ fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), S
             .next()
     };
     let Some(next) = next else {
-        reset_sequential_index(state);
+        *index_guard = 0;
         return Err("End of clipboard history".into());
     };
 
@@ -371,32 +432,22 @@ fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), S
         );
     }
 
-    write_item_to_clipboard(state, &item, text_content, image_bytes)?;
-
-    {
-        let mut cursor = state
-            .sequential_index
-            .lock()
-            .map_err(|e| e.to_string())?;
-        *cursor = index + 1;
-    }
-
     let was_visible = platform::is_panel_visible(app);
     let prev = if was_visible {
-        state
-            .previous_focus
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
+        state.previous_focus.lock().ok().and_then(|mut g| g.take())
     } else {
         None
     };
     if was_visible {
         platform::hide_main_panel(app);
     }
-    std::thread::spawn(move || {
-        platform::restore_focus_and_paste(prev);
-    });
+
+    let job = paste_job_for(&item, text_content, image_bytes, prev, true);
+    if let Err(e) = enqueue_paste(state, job) {
+        *index_guard = 0;
+        return Err(e);
+    }
+    *index_guard = index + 1;
     Ok(())
 }
 
@@ -513,12 +564,10 @@ pub fn setup_sync(
 
     let client = S3SyncClient::from_config(&sync_cfg, None).map_err(|e| e.to_string())?;
 
-    let report = {
-        let mut store = state.store.lock().map_err(|e| e.to_string())?;
-        client
-            .sync_now(&mut store, &device_id)
-            .map_err(|e| e.to_string())?
-    };
+    let _sync_gate = state.sync_gate.lock().map_err(|e| e.to_string())?;
+    let report = client
+        .sync_now(&state.store, &device_id)
+        .map_err(|e| e.to_string())?;
 
     {
         let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
@@ -538,6 +587,9 @@ pub fn sync_now(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<SyncR
 }
 
 pub fn run_sync_cycle(app: &AppHandle, state: &Arc<AppState>) -> Result<SyncReport, String> {
+    // Serialize whole cycles (sync loop vs manual sync) without holding the
+    // store lock: sync_now only locks the store for short phases.
+    let _sync_gate = state.sync_gate.lock().map_err(|e| e.to_string())?;
     let (sync_cfg, device_id) = {
         let cfg = state.config.lock().map_err(|e| e.to_string())?;
         let Some(sync) = cfg.sync.clone() else {
@@ -547,10 +599,7 @@ pub fn run_sync_cycle(app: &AppHandle, state: &Arc<AppState>) -> Result<SyncRepo
     };
 
     let client = S3SyncClient::from_config(&sync_cfg, None).map_err(|e| e.to_string())?;
-    let report = {
-        let mut store = state.store.lock().map_err(|e| e.to_string())?;
-        client.sync_now(&mut store, &device_id)
-    };
+    let report = client.sync_now(&state.store, &device_id);
 
     match report {
         Ok(rep) => {
@@ -600,25 +649,16 @@ fn push_hash_to_clipboard(state: &Arc<AppState>, content_hash: &str) -> Result<(
         (item.kind, text, img)
     };
 
-    {
-        let mut guard = state.suppress_hash.lock().map_err(|e| e.to_string())?;
-        *guard = Some(content_hash.to_string());
-    }
-
-    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
-    match kind {
-        ClipKind::Image => {
-            if let Some(bytes) = image_bytes
-                && let Ok(img) = RustImageData::from_bytes(&bytes)
-            {
-                let _ = ctx.set_image(img);
-            }
-        }
-        _ => {
-            if let Some(t) = text {
-                let _ = ctx.set_text(t);
-            }
-        }
-    }
+    // Route through the paste worker so this write stays ordered against any
+    // queued paste jobs (and their suppress-hash bookkeeping).
+    let job = PasteJob {
+        kind,
+        text,
+        image_bytes,
+        content_hash: content_hash.to_string(),
+        prev: None,
+        paste: false,
+    };
+    enqueue_paste(state, job)?;
     Ok(())
 }

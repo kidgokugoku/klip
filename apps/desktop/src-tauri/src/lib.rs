@@ -2,7 +2,7 @@ mod commands;
 mod platform;
 mod updater;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use clipboard_rs::{
@@ -143,7 +143,12 @@ fn start_clipboard_watcher(app: AppHandle, state: Arc<AppState>) {
         let Ok(ctx) = ClipboardContext::new() else {
             return;
         };
-        let Ok(mut watcher) = ClipboardWatcherContext::new() else {
+        // 100ms poll (library default is 500ms): copying something new must
+        // reset the sequential-paste cursor promptly, and changeCount polls
+        // are cheap. Windows ignores the interval (event-driven watcher).
+        let Ok(mut watcher) =
+            ClipboardWatcherContext::new_with_interval(Duration::from_millis(100))
+        else {
             return;
         };
         watcher.add_handler(WatcherHandler { app, state, ctx });
@@ -244,6 +249,8 @@ pub fn run() {
 
     let show_tray_icon = config.show_tray_icon;
 
+    let (paste_tx, paste_rx) = mpsc::channel();
+
     let state = Arc::new(AppState {
         data_dir,
         config: Mutex::new(config),
@@ -252,7 +259,10 @@ pub fn run() {
         suppress_hash: Mutex::new(None),
         last_sync_error: Mutex::new(None),
         sequential_index: Mutex::new(0),
+        paste_tx,
+        sync_gate: Mutex::new(()),
     });
+    commands::start_paste_worker(state.clone(), paste_rx);
 
     let updater_state = Arc::new(updater::UpdaterState::new());
     let state_for_setup = state.clone();

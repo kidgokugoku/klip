@@ -151,23 +151,32 @@ mod imp {
     }
 
     pub fn restore_focus_and_paste(prev: Option<PreviousFocus>) {
-        if let Some(PreviousFocus {
-            bundle_id: Some(target_id),
-        }) = prev
-        {
+        let target_id = match &prev {
+            Some(PreviousFocus {
+                bundle_id: Some(id),
+            }) => Some(id.clone()),
+            _ => None,
+        };
+        if let Some(target_id) = &target_id {
             let ws = NSWorkspace::sharedWorkspace();
             let running = ws.runningApplications();
             for app in running.iter() {
                 if app
                     .bundleIdentifier()
-                    .is_some_and(|id| id.to_string() == target_id)
+                    .is_some_and(|id| id.to_string() == *target_id)
                 {
-                    let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+                    let _ =
+                        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
                     break;
                 }
             }
+            wait_frontmost(|front| front.as_deref() == Some(target_id.as_str()));
+        } else {
+            // No focus switch to perform (panel hidden, or no previous app
+            // recorded): paste as soon as Klip is no longer frontmost, which
+            // is normally already true, so this returns without any delay.
+            wait_frontmost(|front| front.as_deref() != Some(SELF_BUNDLE_ID));
         }
-        thread::sleep(Duration::from_millis(100));
         if let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             && let (Ok(down), Ok(up)) = (
                 CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true),
@@ -179,6 +188,26 @@ mod imp {
             down.post(CGEventTapLocation::HID);
             thread::sleep(Duration::from_millis(10));
             up.post(CGEventTapLocation::HID);
+        }
+    }
+
+    fn frontmost_bundle_id() -> Option<String> {
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.frontmostApplication()?
+            .bundleIdentifier()
+            .map(|id| id.to_string())
+    }
+
+    /// Polls the frontmost app until `ready` accepts it (5ms interval, 300ms cap).
+    /// Replaces fixed sleeps: when the target app is already frontmost this
+    /// returns on the first check, so sequential pastes post with no added delay.
+    fn wait_frontmost(mut ready: impl FnMut(Option<String>) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while !ready(frontmost_bundle_id()) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -312,8 +341,15 @@ mod imp {
             unsafe {
                 let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
             }
+            // Poll instead of a fixed sleep: returns as soon as the target is
+            // foreground (immediately when it already is), capped at 300ms.
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while unsafe { GetForegroundWindow() }.0 as isize != hwnd
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
-        thread::sleep(Duration::from_millis(80));
         if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
             let _ = enigo.key(Key::Control, Direction::Press);
             let _ = enigo.key(Key::Other(0x56), Direction::Click);

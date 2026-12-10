@@ -227,7 +227,7 @@ fn main() -> Result<()> {
                 )
                 .map_err(|e| anyhow::anyhow!(e))?;
                 let client = S3SyncClient::from_config(&sync_cfg, None)?;
-                let report = client.sync_now(&mut store, &cfg.device_id)?;
+                let report = client.sync_now(&std::sync::Mutex::new(store), &cfg.device_id)?;
                 cfg.sync = Some(sync_cfg);
                 save_config(&data_dir, &cfg)?;
                 println!(
@@ -243,7 +243,7 @@ fn main() -> Result<()> {
                     bail!("sync not configured; run `klip sync setup` first");
                 };
                 let client = S3SyncClient::from_config(sync_cfg, None)?;
-                let report = client.sync_now(&mut store, &cfg.device_id)?;
+                let report = client.sync_now(&std::sync::Mutex::new(store), &cfg.device_id)?;
                 println!(
                     "synced: up_events={} up_blobs={} down_events={} applied={}",
                     report.uploaded_events,
