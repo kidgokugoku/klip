@@ -30,7 +30,7 @@ import type {
 
 const isMac = navigator.platform.toLowerCase().includes("mac");
 const MOD_KEY = isMac ? "⌘" : "Ctrl";
-const PAGE_SIZE = 200;
+const PAGE_SIZE = 48;
 
 export function App() {
   const [search, setSearch] = createSignal("");
@@ -40,6 +40,8 @@ export function App() {
   const [loadingMore, setLoadingMore] = createSignal(false);
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [detail, setDetail] = createSignal<ClipDetail | null>(null);
+  const [fullImageUrl, setFullImageUrl] = createSignal<string | null>(null);
+  const [imageExpanded, setImageExpanded] = createSignal(false);
   const [isComposing, setIsComposing] = createSignal(false);
   const [actionsOpen, setActionsOpen] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -80,6 +82,7 @@ export function App() {
 
   let searchInputRef: HTMLInputElement | undefined;
   let rowRefs: HTMLDivElement[] = [];
+  let itemsRequestSeq = 0;
 
   const selectedItem = createMemo(() => items()[selectedIdx()] ?? null);
 
@@ -110,12 +113,14 @@ export function App() {
   }
 
   async function refreshItems(keepSelection = false) {
+    const seq = ++itemsRequestSeq;
     const loadedCount = keepSelection
       ? Math.max(PAGE_SIZE, items().length)
       : PAGE_SIZE;
     const list = await invoke<ClipItem[]>("query_items", {
       query: currentQueryParams(0, loadedCount),
     });
+    if (seq !== itemsRequestSeq) return;
     setItems(list);
     setHasMore(list.length >= loadedCount);
     if (!keepSelection) {
@@ -149,6 +154,26 @@ export function App() {
     }
   }
 
+  async function toggleFullImage() {
+    const item = selectedItem();
+    if (!item || item.kind !== "image") return;
+    if (imageExpanded()) {
+      setImageExpanded(false);
+      return;
+    }
+    setImageExpanded(true);
+    if (!fullImageUrl()) {
+      try {
+        const url = await invoke<string | null>("get_item_image", {
+          id: item.id,
+        });
+        if (selectedItem()?.id === item.id && url) setFullImageUrl(url);
+      } catch (e) {
+        flash(String(e));
+      }
+    }
+  }
+
   async function refreshSettings() {
     const s = await invoke<AppSettings>("get_settings");
     setPasteOnEnter(s.pasteOnEnter);
@@ -177,11 +202,14 @@ export function App() {
   createEffect(() => {
     void search();
     void filter();
-    void refreshItems(false);
+    const t = setTimeout(() => void refreshItems(false), 40);
+    onCleanup(() => clearTimeout(t));
   });
 
   createEffect(() => {
     const item = selectedItem();
+    setImageExpanded(false);
+    setFullImageUrl(null);
     if (!item) {
       setDetail(null);
       return;
@@ -630,11 +658,26 @@ export function App() {
                   <Show when={item().kind === "image"}>
                     <div class="preview-image-wrap">
                       <Show
-                        when={detail()?.imageDataUrl}
+                        when={
+                          imageExpanded() && fullImageUrl()
+                            ? fullImageUrl()
+                            : detail()?.thumbDataUrl
+                        }
                         fallback={<div class="empty">Loading image...</div>}
                       >
                         {(src) => (
-                          <img class="preview-image" src={src()} alt="clipboard" />
+                          <img
+                            class="preview-image"
+                            src={src()}
+                            alt="clipboard"
+                            title={
+                              imageExpanded()
+                                ? "Click to show thumbnail"
+                                : "Click to show full image"
+                            }
+                            onClick={() => void toggleFullImage()}
+                            style={{ cursor: "zoom-in" }}
+                          />
                         )}
                       </Show>
                     </div>

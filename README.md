@@ -4,8 +4,8 @@ Raycast-style cross-platform clipboard manager (macOS + Windows) with local SQLi
 
 ## Architecture
 
-- `crates/klip-core`: Storage (`SQLite` + `FTS5`), image blob/thumbnail management, `Argon2id` + `XChaCha20-Poly1305` E2EE envelope, Cloudflare R2 / S3 sync via `rusty-s3`, privacy marker filtering, and read-only Maccy importer.
-- `crates/klip-cli`: Terminal CLI (`klip list`, `klip search`, `klip copy`, `klip import-maccy`, `klip sync`, `klip update`).
+- `crates/klip-core`: Storage (`SQLite` + `FTS5`), image blob/thumbnail management, `Argon2id` + `XChaCha20-Poly1305` E2EE envelope, Cloudflare R2 / S3 sync via `rusty-s3`, and privacy marker filtering.
+- `crates/klip-cli`: Terminal CLI (`klip list`, `klip search`, `klip copy`, `klip sync`, `klip update`).
 - `apps/desktop`: Tauri v2 + SolidJS Split-Pane floating panel (`NSPanel` on macOS for fullscreen overlay + non-activating focus; `GetForegroundWindow` + `SendInput` auto-paste on Windows; signed auto-updates via GitHub Releases).
 
 ## Default Shortcuts
@@ -27,9 +27,6 @@ Raycast-style cross-platform clipboard manager (macOS + Windows) with local SQLi
 ```bash
 # Install CLI to ~/.local/bin/klip
 just install-cli
-
-# Read-only import from Maccy
-klip import-maccy
 
 # Configure paste & retention limits (count | days | both | unlimited)
 klip config --paste-on-enter true --retention both --max-items 10000 --max-days 90

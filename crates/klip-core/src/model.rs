@@ -61,7 +61,7 @@ pub struct ClipItem {
 pub struct ClipDetail {
     pub item: ClipItem,
     pub text_content: Option<String>,
-    pub image_data_url: Option<String>,
+    pub thumb_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -122,15 +122,6 @@ pub enum SyncOp {
         content_hash: String,
         deleted_at: i64,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MaccyImportReport {
-    pub imported: usize,
-    pub skipped_duplicates: usize,
-    pub skipped_empty_or_unsupported: usize,
-    pub db_path: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

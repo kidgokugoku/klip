@@ -3,9 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData, common::RustImage};
 use klip_core::config::{
-    Config, DEFAULT_AUTO_SYNC_SECS, RetentionMode, SyncConfig, save_config,
+    Config, DEFAULT_AUTO_SYNC_SECS, RetentionMode, prepare_sync_config, save_config,
 };
-use klip_core::crypto;
 use klip_core::model::{ClipDetail, ClipItem, ClipKind, ClipQuery, SyncReport};
 use klip_core::storage::ClipStore;
 use klip_core::sync::S3SyncClient;
@@ -212,6 +211,15 @@ pub fn query_items(state: State<'_, Arc<AppState>>, query: ClipQuery) -> Result<
 pub fn get_item_detail(state: State<'_, Arc<AppState>>, id: String) -> Result<Option<ClipDetail>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.get_detail(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_item_image(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.get_image_data_url(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -490,56 +498,18 @@ pub fn setup_sync(
         (cfg.sync.clone(), cfg.device_id.clone())
     };
 
-    let bucket = req.bucket.trim().to_string();
-    let prefix = req.prefix.trim().to_string();
-
-    let secret_access_key = {
-        let raw = req.secret_access_key.trim();
-        if raw.is_empty() {
-            existing_sync
-                .as_ref()
-                .map(|s| s.secret_access_key.clone())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Secret Access Key is required".to_string())?
-        } else {
-            raw.to_string()
-        }
-    };
-
-    let (salt_b64, derived_key_b64) = if req.passphrase.is_empty() {
-        let existing = existing_sync
-            .as_ref()
-            .ok_or_else(|| "E2EE Passphrase is required".to_string())?;
-        if existing.bucket != bucket || existing.prefix != prefix {
-            return Err("Passphrase is required when changing bucket or prefix".into());
-        }
-        let derived = existing
-            .derived_key_b64
-            .clone()
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| "E2EE Passphrase is required".to_string())?;
-        (existing.salt_b64.clone(), Some(derived))
-    } else {
-        let salt = crypto::deterministic_vault_salt(&format!("{bucket}/{prefix}"));
-        let derived = crypto::derive_key(&req.passphrase, &salt).map_err(|e| e.to_string())?;
-        (
-            crypto::encode_bytes(&salt),
-            Some(crypto::encode_bytes(&derived)),
-        )
-    };
-
-    let sync_cfg = SyncConfig {
-        endpoint: req.endpoint.trim().to_string(),
-        bucket,
-        region: req.region.trim().to_string(),
-        prefix,
-        access_key_id: req.access_key_id.trim().to_string(),
-        secret_access_key,
-        salt_b64,
-        derived_key_b64,
-        auto_sync_secs: req.auto_sync_secs.max(5),
-        push_latest_to_clipboard: req.push_latest_to_clipboard,
-    };
+    let sync_cfg = prepare_sync_config(
+        existing_sync.as_ref(),
+        &req.endpoint,
+        &req.bucket,
+        &req.region,
+        &req.prefix,
+        &req.access_key_id,
+        &req.secret_access_key,
+        &req.passphrase,
+        req.auto_sync_secs.max(5),
+        req.push_latest_to_clipboard,
+    )?;
 
     let client = S3SyncClient::from_config(&sync_cfg, None).map_err(|e| e.to_string())?;
 

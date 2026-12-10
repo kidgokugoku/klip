@@ -28,7 +28,7 @@ export interface ClipItem {
 export interface ClipDetail {
   item: ClipItem;
   textContent?: string | null;
-  imageDataUrl?: string | null;
+  thumbDataUrl?: string | null;
 }
 
 export interface SyncStatusInfo {

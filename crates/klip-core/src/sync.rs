@@ -33,6 +33,8 @@ pub enum SyncError {
     Storage(#[from] StorageError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("sync operation failed: {0}")]
+    Worker(String),
 }
 
 pub struct S3SyncClient {
@@ -41,6 +43,20 @@ pub struct S3SyncClient {
     http: Client,
     prefix: String,
     key: [u8; 32],
+}
+
+enum PushJob {
+    Blob { key: String, png: Vec<u8> },
+    Event {
+        event_id: String,
+        key: String,
+        payload: Vec<u8>,
+    },
+}
+
+enum PushOutcome {
+    Blob(bool),
+    Event(String),
 }
 
 impl S3SyncClient {
@@ -97,78 +113,156 @@ impl S3SyncClient {
             ..Default::default()
         };
 
-        // 1. Push pending blobs & events from local outbox.
+        // 1. Push pending blobs & events from local outbox. Blob payloads are
+        // read sequentially (the store is not shared across threads), then
+        // all network operations run through a bounded worker pool. Events
+        // are independent objects, so out-of-order completion is safe; an
+        // event is only marked sent after its upload succeeded.
         let pending = store.pending_events()?;
-        for (event_id, payload_json, blob_hash) in pending {
+        let mut jobs: Vec<PushJob> = Vec::new();
+        for (event_id, payload_json, blob_hash) in &pending {
             if let Some(hash) = blob_hash.as_deref()
                 && store.has_blob(hash)
             {
                 let blob_key = self.scoped_key(&format!("blobs/{hash}.enc"));
-                if !self.head_exists(&blob_key)? {
-                    let png = store.read_blob(hash)?;
-                    let sealed = crypto::seal(&self.key, blob_key.as_bytes(), &png)?;
-                    self.put_object(&blob_key, sealed)?;
-                    report.uploaded_blobs += 1;
+                let png = store.read_blob(hash)?;
+                jobs.push(PushJob::Blob { key: blob_key, png });
+            }
+            let evt_key = self.scoped_key(&format!("events/{local_device_id}/{event_id}.enc"));
+            jobs.push(PushJob::Event {
+                event_id: event_id.clone(),
+                key: evt_key,
+                payload: payload_json.as_bytes().to_vec(),
+            });
+        }
+        if !jobs.is_empty() {
+            let mut first_err: Option<SyncError> = None;
+            for res in parallel_map(&jobs, |job| self.run_push_job(job)) {
+                match res {
+                    Ok(PushOutcome::Blob(counted)) => {
+                        if counted {
+                            report.uploaded_blobs += 1;
+                        }
+                    }
+                    Ok(PushOutcome::Event(event_id)) => {
+                        store.mark_event_sent(&event_id)?;
+                        report.uploaded_events += 1;
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
                 }
             }
-
-            let evt_key = self.scoped_key(&format!("events/{local_device_id}/{event_id}.enc"));
-            let sealed_evt = crypto::seal(&self.key, evt_key.as_bytes(), payload_json.as_bytes())?;
-            self.put_object(&evt_key, sealed_evt)?;
-            store.mark_event_sent(&event_id)?;
-            report.uploaded_events += 1;
+            if let Some(e) = first_err {
+                return Err(e);
+            }
         }
 
-        // 2. Pull unseen remote events from all devices.
+        // 2. Pull unseen remote events from all devices. Seen keys are
+        // resolved with one batched query instead of one query per key.
         let events_prefix = self.scoped_key("events/");
         let mut keys = self.list_all_keys(&events_prefix)?;
         keys.sort();
-
+        let seen = store.seen_remote_keys(&keys)?;
         let local_prefix = self.scoped_key(&format!("events/{local_device_id}/"));
-        let mut newest_ts: i64 = 0;
+        let unseen: Vec<String> = keys
+            .into_iter()
+            .filter(|k| {
+                !k.starts_with(&local_prefix) && k.ends_with(".enc") && !seen.contains(k)
+            })
+            .collect();
 
-        for obj_key in keys {
-            if obj_key.starts_with(&local_prefix) || !obj_key.ends_with(".enc") {
-                continue;
-            }
-            if store.is_remote_event_seen(&obj_key)? {
-                continue;
-            }
-
-            let encrypted = self.get_object(&obj_key)?;
-            let plaintext = crypto::open(&self.key, obj_key.as_bytes(), &encrypted)?;
+        // Download + decrypt + parse in parallel, keeping key order.
+        let mut events: Vec<(String, SyncEvent)> = Vec::new();
+        for res in parallel_map(&unseen, |key| -> Result<(String, SyncEvent), SyncError> {
+            let encrypted = self.get_object(key)?;
+            let plaintext = crypto::open(&self.key, key.as_bytes(), &encrypted)?;
             let evt: SyncEvent = serde_json::from_slice(&plaintext)?;
-            report.downloaded_events += 1;
+            Ok((key.clone(), evt))
+        }) {
+            events.push(res?);
+        }
+        report.downloaded_events = events.len();
 
+        // Fetch missing image blobs in parallel (distinct hashes only).
+        let mut blob_map: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut needed: Vec<(String, String)> = Vec::new();
+        for (_, evt) in &events {
+            if let SyncOp::Upsert {
+                kind: ClipKind::Image,
+                blob_hash: Some(hash),
+                ..
+            } = &evt.op
+                && wanted.insert(hash.clone())
+                && !store.has_blob(hash)
+            {
+                needed.push((hash.clone(), self.scoped_key(&format!("blobs/{hash}.enc"))));
+            }
+        }
+        if !needed.is_empty() {
+            for res in parallel_map(&needed, |(hash, blob_key)| {
+                Ok::<(String, Vec<u8>), SyncError>((hash.clone(), {
+                    let enc = self.get_object(blob_key)?;
+                    crypto::open(&self.key, blob_key.as_bytes(), &enc)?
+                }))
+            }) {
+                let (hash, bytes) = res?;
+                blob_map.insert(hash, bytes);
+            }
+        }
+
+        // Apply sequentially in key order, exactly as before.
+        let mut newest_ts: i64 = 0;
+        for (obj_key, evt) in &events {
             let blob_bytes = if let SyncOp::Upsert {
                 kind: ClipKind::Image,
                 blob_hash: Some(hash),
                 ..
             } = &evt.op
             {
-                if !store.has_blob(hash) {
-                    let blob_key = self.scoped_key(&format!("blobs/{hash}.enc"));
-                    let enc_blob = self.get_object(&blob_key)?;
-                    Some(crypto::open(&self.key, blob_key.as_bytes(), &enc_blob)?)
-                } else {
-                    None
-                }
+                blob_map.get(hash).map(|v| v.as_slice())
             } else {
                 None
             };
-
-            if let Some(applied) = store.apply_remote_event(&evt, blob_bytes.as_deref())? {
+            if let Some(applied) = store.apply_remote_event(evt, blob_bytes)? {
                 report.applied_items += 1;
                 if applied.last_copied_at >= newest_ts {
                     newest_ts = applied.last_copied_at;
                     report.latest_remote_hash = Some(applied.content_hash);
                 }
             }
-            store.mark_remote_event_seen(&obj_key)?;
+            store.mark_remote_event_seen(obj_key)?;
         }
 
         store.set_meta("last_synced_at", &report.synced_at.to_string())?;
         Ok(report)
+    }
+
+    fn run_push_job(&self, job: &PushJob) -> Result<PushOutcome, SyncError> {
+        match job {
+            PushJob::Blob { key, png } => {
+                if self.head_exists(key)? {
+                    Ok(PushOutcome::Blob(false))
+                } else {
+                    let sealed = crypto::seal(&self.key, key.as_bytes(), png)?;
+                    self.put_object(key, sealed)?;
+                    Ok(PushOutcome::Blob(true))
+                }
+            }
+            PushJob::Event {
+                event_id,
+                key,
+                payload,
+            } => {
+                let sealed = crypto::seal(&self.key, key.as_bytes(), payload)?;
+                self.put_object(key, sealed)?;
+                Ok(PushOutcome::Event(event_id.clone()))
+            }
+        }
     }
 
     fn head_exists(&self, key: &str) -> Result<bool, SyncError> {
@@ -247,4 +341,43 @@ impl S3SyncClient {
         }
         Ok(all)
     }
+}
+
+/// Runs `work` over `items` on a bounded pool of scoped threads, returning
+/// results in input order. Worker failures are flattened to strings inside
+/// the threads (not every error type is `Send`) and re-wrapped afterwards.
+fn parallel_map<T, R, F>(items: &[T], work: F) -> Vec<Result<R, SyncError>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R, SyncError> + Sync + Send,
+{
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let results: Mutex<Vec<(usize, Result<R, String>)>> =
+        Mutex::new(Vec::with_capacity(items.len()));
+    let next = AtomicUsize::new(0);
+    let workers = 8usize.min(items.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let results = &results;
+            let next = &next;
+            let work = &work;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let out = work(&items[i]).map_err(|e| e.to_string());
+                results.lock().expect("results mutex poisoned").push((i, out));
+            });
+        }
+    });
+    let mut collected = results.into_inner().expect("results mutex poisoned");
+    collected.sort_by_key(|(i, _)| *i);
+    collected
+        .into_iter()
+        .map(|(_, r)| r.map_err(SyncError::Worker))
+        .collect()
 }

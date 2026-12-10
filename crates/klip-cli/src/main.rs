@@ -1,17 +1,14 @@
 mod update;
 
 use std::io::{self, BufRead, IsTerminal};
-use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData, common::RustImage};
 use klip_core::config::{
-    DEFAULT_AUTO_SYNC_SECS, RetentionMode, SyncConfig, default_data_dir, load_or_create_config,
-    save_config,
+    DEFAULT_AUTO_SYNC_SECS, RetentionMode, default_data_dir, load_or_create_config,
+    prepare_sync_config, save_config,
 };
-use klip_core::crypto;
-use klip_core::maccy::import_from_maccy;
 use klip_core::model::{ClipKind, ClipQuery};
 use klip_core::storage::ClipStore;
 use klip_core::sync::S3SyncClient;
@@ -48,13 +45,6 @@ enum Command {
     },
     /// Copy an item back to the system clipboard by ID
     Copy { id: String },
-    /// Read-only import from Maccy Storage.sqlite
-    ImportMaccy {
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[arg(long, help = "Also enqueue imported items for R2 sync")]
-        sync: bool,
-    },
     /// Manage E2EE Cloudflare R2 / S3 sync
     Sync {
         #[command(subcommand)]
@@ -212,23 +202,6 @@ fn main() -> Result<()> {
             store.mark_used(&id)?;
             println!("copied {} ({})", item.id, item.kind.as_str());
         }
-        Command::ImportMaccy { path, sync } => {
-            let report = import_from_maccy(
-                &mut store,
-                path.as_deref(),
-                &cfg.device_id,
-                &cfg.device_name,
-                sync,
-                cfg.max_image_bytes,
-            )?;
-            println!(
-                "imported={} duplicates={} skipped={} from {}",
-                report.imported,
-                report.skipped_duplicates,
-                report.skipped_empty_or_unsupported,
-                report.db_path
-            );
-        }
         Command::Sync { sub } => match sub {
             SyncCmd::Setup {
                 bucket,
@@ -240,20 +213,19 @@ fn main() -> Result<()> {
                 push_latest_to_clipboard,
             } => {
                 let (secret, passphrase) = read_two_secrets()?;
-                let salt = crypto::deterministic_vault_salt(&format!("{bucket}/{prefix}"));
-                let derived = crypto::derive_key(&passphrase, &salt)?;
-                let sync_cfg = SyncConfig {
-                    endpoint,
-                    bucket,
-                    region,
-                    prefix,
-                    access_key_id,
-                    secret_access_key: secret,
-                    salt_b64: crypto::encode_bytes(&salt),
-                    derived_key_b64: Some(crypto::encode_bytes(&derived)),
+                let sync_cfg = prepare_sync_config(
+                    cfg.sync.as_ref(),
+                    &endpoint,
+                    &bucket,
+                    &region,
+                    &prefix,
+                    &access_key_id,
+                    &secret,
+                    &passphrase,
                     auto_sync_secs,
                     push_latest_to_clipboard,
-                };
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
                 let client = S3SyncClient::from_config(&sync_cfg, None)?;
                 let report = client.sync_now(&mut store, &cfg.device_id)?;
                 cfg.sync = Some(sync_cfg);
@@ -326,6 +298,7 @@ fn main() -> Result<()> {
             }
             save_config(&data_dir, &cfg)?;
             let pruned = store.prune(cfg.retention_mode, cfg.max_history_items, cfg.max_history_days)?;
+            store.cleanup_orphan_blobs()?;
             println!(
                 "saved config: paste_on_enter={} tray_icon={} retention={:?} max_items={} max_days={} max_image_mb={} (pruned={})",
                 cfg.paste_on_enter,
@@ -339,6 +312,7 @@ fn main() -> Result<()> {
         }
         Command::Prune => {
             let pruned = store.prune(cfg.retention_mode, cfg.max_history_items, cfg.max_history_days)?;
+            store.cleanup_orphan_blobs()?;
             println!("pruned {pruned} unpinned items");
         }
         Command::Update { check, yes } => {

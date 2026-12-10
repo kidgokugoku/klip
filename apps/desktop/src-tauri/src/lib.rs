@@ -46,7 +46,7 @@ impl ClipboardHandler for WatcherHandler {
             return;
         }
 
-        let input = if self.ctx.has(ContentFormat::Text) {
+        let (input, hash) = if self.ctx.has(ContentFormat::Text) {
             let Ok(text) = self.ctx.get_text() else {
                 return;
             };
@@ -57,15 +57,18 @@ impl ClipboardHandler for WatcherHandler {
             if is_suppressed(&self.state, &hash) {
                 return;
             }
-            NewClipInput {
-                kind: ClipKind::Text,
-                text: Some(text),
-                png_bytes: None,
-                source_app,
-                copied_at_ms: None,
-                pinned: false,
-                copy_count: None,
-            }
+            (
+                NewClipInput {
+                    kind: ClipKind::Text,
+                    text: Some(text),
+                    png_bytes: None,
+                    source_app,
+                    copied_at_ms: None,
+                    pinned: false,
+                    copy_count: None,
+                },
+                hash,
+            )
         } else if self.ctx.has(ContentFormat::Image) {
             let Ok(img) = self.ctx.get_image() else {
                 return;
@@ -81,15 +84,18 @@ impl ClipboardHandler for WatcherHandler {
             if is_suppressed(&self.state, &hash) {
                 return;
             }
-            NewClipInput {
-                kind: ClipKind::Image,
-                text: None,
-                png_bytes: Some(bytes),
-                source_app,
-                copied_at_ms: None,
-                pinned: false,
-                copy_count: None,
-            }
+            (
+                NewClipInput {
+                    kind: ClipKind::Image,
+                    text: None,
+                    png_bytes: Some(bytes),
+                    source_app,
+                    copied_at_ms: None,
+                    pinned: false,
+                    copy_count: None,
+                },
+                hash,
+            )
         } else {
             return;
         };
@@ -98,13 +104,14 @@ impl ClipboardHandler for WatcherHandler {
             let Ok(mut store) = self.state.store.lock() else {
                 return;
             };
-            let res = store.capture_local(
+            let res = store.capture_local_hashed(
                 input,
                 &cfg.device_id,
                 &cfg.device_name,
                 cfg.sync.is_some(),
+                hash,
             );
-            let _ = store.prune(
+            let _ = store.prune_batched(
                 cfg.retention_mode,
                 cfg.max_history_items,
                 cfg.max_history_days,
@@ -302,6 +309,7 @@ pub fn run() {
             commands::update_settings,
             commands::query_items,
             commands::get_item_detail,
+            commands::get_item_image,
             commands::hide_panel,
             commands::copy_item,
             commands::sequential_paste,

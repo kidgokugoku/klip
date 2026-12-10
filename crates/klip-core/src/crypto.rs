@@ -23,12 +23,6 @@ pub enum CryptoError {
     InvalidKey(String),
 }
 
-pub fn generate_salt() -> [u8; SALT_LEN] {
-    let mut salt = [0u8; SALT_LEN];
-    rand::rng().fill_bytes(&mut salt);
-    salt
-}
-
 pub fn encode_bytes(bytes: &[u8]) -> String {
     B64.encode(bytes)
 }

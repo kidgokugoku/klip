@@ -176,3 +176,73 @@ pub fn save_config(data_dir: &Path, cfg: &Config) -> Result<(), ConfigError> {
     }
     Ok(())
 }
+
+/// Builds a validated [`SyncConfig`] from user-supplied setup fields.
+///
+/// A blank secret reuses the existing config's secret. A blank passphrase
+/// reuses the existing salt/derived key, but only when bucket and prefix are
+/// unchanged (the derived key is bound to that vault). A non-blank passphrase
+/// derives a fresh key from the deterministic vault salt.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_sync_config(
+    existing: Option<&SyncConfig>,
+    endpoint: &str,
+    bucket: &str,
+    region: &str,
+    prefix: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    passphrase: &str,
+    auto_sync_secs: u64,
+    push_latest_to_clipboard: bool,
+) -> Result<SyncConfig, String> {
+    use crate::crypto;
+
+    let bucket = bucket.trim();
+    let prefix = prefix.trim();
+
+    let secret_access_key = {
+        let raw = secret_access_key.trim();
+        if raw.is_empty() {
+            existing
+                .map(|s| s.secret_access_key.clone())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Secret Access Key is required".to_string())?
+        } else {
+            raw.to_string()
+        }
+    };
+
+    let (salt_b64, derived_key_b64) = if passphrase.is_empty() {
+        let existing = existing.ok_or_else(|| "E2EE Passphrase is required".to_string())?;
+        if existing.bucket.trim() != bucket || existing.prefix.trim() != prefix {
+            return Err("Passphrase is required when changing bucket or prefix".into());
+        }
+        let derived = existing
+            .derived_key_b64
+            .clone()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| "E2EE Passphrase is required".to_string())?;
+        (existing.salt_b64.clone(), Some(derived))
+    } else {
+        let salt = crypto::deterministic_vault_salt(&format!("{bucket}/{prefix}"));
+        let derived = crypto::derive_key(passphrase, &salt).map_err(|e| e.to_string())?;
+        (
+            crypto::encode_bytes(&salt),
+            Some(crypto::encode_bytes(&derived)),
+        )
+    };
+
+    Ok(SyncConfig {
+        endpoint: endpoint.trim().to_string(),
+        bucket: bucket.to_string(),
+        region: region.trim().to_string(),
+        prefix: prefix.to_string(),
+        access_key_id: access_key_id.trim().to_string(),
+        secret_access_key,
+        salt_b64,
+        derived_key_b64,
+        auto_sync_secs,
+        push_latest_to_clipboard,
+    })
+}

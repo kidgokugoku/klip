@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use image::{ImageFormat, imageops::FilterType};
+use image::{ImageFormat, ImageReader};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -14,6 +14,15 @@ use crate::config::RetentionMode;
 use crate::model::{
     ClipDetail, ClipItem, ClipKind, ClipQuery, NewClipInput, SyncEvent, SyncOp,
 };
+
+const CLIP_SELECT_WITH_TEXT: &str = r#"
+            SELECT id, content_hash, kind, title, preview_text, color_css,
+                   source_app, source_device, char_count, word_count,
+                   image_width, image_height, byte_size, copy_count,
+                   pinned, first_copied_at, last_copied_at, updated_at,
+                   last_used_at, deleted_at, thumb_path, blob_path, text_content
+            FROM clips WHERE id = ?1 AND deleted_at IS NULL
+            "#;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -98,6 +107,8 @@ impl ClipStore {
                 ON clips (deleted_at, pinned DESC, last_copied_at DESC);
             CREATE INDEX IF NOT EXISTS idx_clips_kind
                 ON clips (deleted_at, kind, pinned DESC, last_copied_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clips_effective
+                ON clips (deleted_at, pinned DESC, (COALESCE(last_used_at, last_copied_at)) DESC, last_copied_at DESC);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(
                 clip_id UNINDEXED,
@@ -141,7 +152,10 @@ impl ClipStore {
     }
 
     pub fn now_ms() -> i64 {
-        jiff::Timestamp::now().as_millisecond()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
     }
 
     pub fn capture_local(
@@ -151,6 +165,37 @@ impl ClipStore {
         device_name: &str,
         queue_sync: bool,
     ) -> Result<Option<ClipItem>, StorageError> {
+        self.capture_local_inner(input, device_id, device_name, queue_sync, None)
+    }
+
+    /// Like `capture_local`, but reuses a content hash the caller already
+    /// computed (e.g. for clipboard self-suppression checks) instead of
+    /// hashing the payload a second time.
+    pub fn capture_local_hashed(
+        &mut self,
+        input: NewClipInput,
+        device_id: &str,
+        device_name: &str,
+        queue_sync: bool,
+        precomputed_hash: String,
+    ) -> Result<Option<ClipItem>, StorageError> {
+        self.capture_local_inner(
+            input,
+            device_id,
+            device_name,
+            queue_sync,
+            Some(precomputed_hash),
+        )
+    }
+
+    fn capture_local_inner(
+        &mut self,
+        input: NewClipInput,
+        device_id: &str,
+        device_name: &str,
+        queue_sync: bool,
+        precomputed_hash: Option<String>,
+    ) -> Result<Option<ClipItem>, StorageError> {
         let now = input.copied_at_ms.unwrap_or_else(Self::now_ms);
         let (content_hash, kind, title, preview_text, text_content, color_css, char_count, word_count, image_width, image_height, byte_size, blob_path, thumb_path, blob_hash) =
             match input.kind {
@@ -159,7 +204,7 @@ impl ClipStore {
                         .png_bytes
                         .filter(|b| !b.is_empty())
                         .ok_or_else(|| StorageError::InvalidInput("empty image bytes".into()))?;
-                    let hash = sha256_hex(&png);
+                    let hash = precomputed_hash.unwrap_or_else(|| sha256_hex(&png));
                     let (w, h, b_rel, t_rel) = self.store_image_blob(&hash, &png)?;
                     let title = format!("Image ({w}×{h})");
                     (
@@ -184,7 +229,7 @@ impl ClipStore {
                         .text
                         .filter(|t| !t.trim().is_empty())
                         .ok_or_else(|| StorageError::InvalidInput("empty text".into()))?;
-                    let hash = sha256_hex(raw.as_bytes());
+                    let hash = precomputed_hash.unwrap_or_else(|| sha256_hex(raw.as_bytes()));
                     let classified = classify_text(&raw);
                     let byte_size = raw.len() as u64;
                     (
@@ -235,12 +280,11 @@ impl ClipStore {
         })?;
 
         if queue_sync {
-            let evt = SyncEvent {
-                event_id: Ulid::new().to_string(),
-                device_id: device_id.to_string(),
-                device_name: device_name.to_string(),
-                created_at: now,
-                op: SyncOp::Upsert {
+            self.enqueue_op(
+                device_id,
+                device_name,
+                now,
+                SyncOp::Upsert {
                     content_hash: item.content_hash.clone(),
                     kind: item.kind,
                     text: text_content,
@@ -254,8 +298,8 @@ impl ClipStore {
                     copy_count: item.copy_count,
                     pinned: item.pinned,
                 },
-            };
-            self.enqueue_event(&evt, blob_hash.as_deref())?;
+                blob_hash.as_deref(),
+            )?;
         }
 
         Ok(Some(item))
@@ -443,7 +487,7 @@ impl ClipStore {
         args.push(limit.into());
         args.push(offset.into());
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_clip_item)?;
         let mut items = Vec::new();
         for row in rows {
@@ -453,35 +497,15 @@ impl ClipStore {
     }
 
     pub fn get_detail(&self, id: &str) -> Result<Option<ClipDetail>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT id, content_hash, kind, title, preview_text, color_css,
-                   source_app, source_device, char_count, word_count,
-                   image_width, image_height, byte_size, copy_count,
-                   pinned, first_copied_at, last_copied_at, updated_at,
-                   last_used_at, deleted_at, thumb_path, blob_path, text_content
-            FROM clips WHERE id = ?1 AND deleted_at IS NULL
-            "#,
-        )?;
-        let row = stmt
-            .query_row(params![id], |r| {
-                let item = row_to_clip_item(r)?;
-                let text_content: Option<String> = r.get(22)?;
-                Ok((item, text_content))
-            })
-            .optional()?;
-
-        let Some((item, text_content)) = row else {
+        let Some((item, text_content)) = self.get_by_id(id)? else {
             return Ok(None);
         };
 
-        let image_data_url = if item.kind == ClipKind::Image {
-            item.blob_path.as_ref().and_then(|rel| {
-                let path = self.data_dir.join(rel);
-                fs::read(path)
-                    .ok()
-                    .map(|bytes| format!("data:image/png;base64,{}", B64.encode(bytes)))
-            })
+        // Preview uses the pre-generated thumbnail; the full-size image is
+        // loaded on demand via `get_image_data_url`.
+        let thumb_data_url = if item.kind == ClipKind::Image {
+            self.data_url_for(item.thumb_path.as_deref())
+                .or_else(|| self.data_url_for(item.blob_path.as_deref()))
         } else {
             None
         };
@@ -489,8 +513,26 @@ impl ClipStore {
         Ok(Some(ClipDetail {
             item,
             text_content,
-            image_data_url,
+            thumb_data_url,
         }))
+    }
+
+    /// Full-size image as a data URL, loaded lazily when the user expands
+    /// a preview (the list detail only carries the thumbnail).
+    pub fn get_image_data_url(&self, id: &str) -> Result<Option<String>, StorageError> {
+        let Some((item, _)) = self.get_by_id(id)? else {
+            return Ok(None);
+        };
+        if item.kind != ClipKind::Image {
+            return Ok(None);
+        }
+        Ok(self.data_url_for(item.blob_path.as_deref()))
+    }
+
+    fn data_url_for(&self, rel: Option<&str>) -> Option<String> {
+        let rel = rel?;
+        let bytes = fs::read(self.data_dir.join(rel)).ok()?;
+        Some(format!("data:image/png;base64,{}", B64.encode(bytes)))
     }
 
     pub fn read_image_bytes(&self, item: &ClipItem) -> Result<Option<Vec<u8>>, StorageError> {
@@ -506,16 +548,7 @@ impl ClipStore {
     }
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<(ClipItem, Option<String>)>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT id, content_hash, kind, title, preview_text, color_css,
-                   source_app, source_device, char_count, word_count,
-                   image_width, image_height, byte_size, copy_count,
-                   pinned, first_copied_at, last_copied_at, updated_at,
-                   last_used_at, deleted_at, thumb_path, blob_path, text_content
-            FROM clips WHERE id = ?1 AND deleted_at IS NULL
-            "#,
-        )?;
+        let mut stmt = self.conn.prepare_cached(CLIP_SELECT_WITH_TEXT)?;
         let res = stmt
             .query_row(params![id], |r| {
                 let item = row_to_clip_item(r)?;
@@ -562,18 +595,17 @@ impl ClipStore {
             params![id, new_pin as i64, now],
         )?;
         if queue_sync {
-            let evt = SyncEvent {
-                event_id: Ulid::new().to_string(),
-                device_id: device_id.to_string(),
-                device_name: device_name.to_string(),
-                created_at: now,
-                op: SyncOp::SetPin {
+            self.enqueue_op(
+                device_id,
+                device_name,
+                now,
+                SyncOp::SetPin {
                     content_hash,
                     pinned: new_pin,
                     updated_at: now,
                 },
-            };
-            self.enqueue_event(&evt, None)?;
+                None,
+            )?;
         }
         Ok(Some(new_pin))
     }
@@ -605,17 +637,16 @@ impl ClipStore {
             .execute("DELETE FROM clips_fts WHERE clip_id = ?1", params![id])?;
 
         if queue_sync {
-            let evt = SyncEvent {
-                event_id: Ulid::new().to_string(),
-                device_id: device_id.to_string(),
-                device_name: device_name.to_string(),
-                created_at: now,
-                op: SyncOp::Delete {
+            self.enqueue_op(
+                device_id,
+                device_name,
+                now,
+                SyncOp::Delete {
                     content_hash,
                     deleted_at: now,
                 },
-            };
-            self.enqueue_event(&evt, None)?;
+                None,
+            )?;
         }
         Ok(true)
     }
@@ -648,17 +679,16 @@ impl ClipStore {
 
         if queue_sync {
             for (_, content_hash) in &targets {
-                let evt = SyncEvent {
-                    event_id: Ulid::new().to_string(),
-                    device_id: device_id.to_string(),
-                    device_name: device_name.to_string(),
-                    created_at: now,
-                    op: SyncOp::Delete {
+                self.enqueue_op(
+                    device_id,
+                    device_name,
+                    now,
+                    SyncOp::Delete {
                         content_hash: content_hash.clone(),
                         deleted_at: now,
                     },
-                };
-                self.enqueue_event(&evt, None)?;
+                    None,
+                )?;
             }
         }
         Ok(targets.len())
@@ -671,6 +701,41 @@ impl ClipStore {
         max_days: u32,
     ) -> Result<usize, StorageError> {
         self.prune_at(mode, max_items, max_days, Self::now_ms())
+    }
+
+    /// Batched retention enforcement for the hot capture path: does nothing
+    /// until the excess reaches 128 items (count modes) or an item is
+    /// actually expired (days modes), then runs the exact `prune_at`.
+    pub fn prune_batched(
+        &mut self,
+        mode: RetentionMode,
+        max_items: usize,
+        max_days: u32,
+    ) -> Result<usize, StorageError> {
+        let now = Self::now_ms();
+        let mut needs = false;
+        if matches!(mode, RetentionMode::Count | RetentionMode::Both) && max_items > 0 {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM clips WHERE deleted_at IS NULL AND pinned = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            needs |= count > max_items as i64 + 128;
+        }
+        if matches!(mode, RetentionMode::Days | RetentionMode::Both) && max_days > 0 {
+            let cutoff = now - i64::from(max_days) * 86_400_000;
+            let expired: i64 = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clips WHERE deleted_at IS NULL AND pinned = 0 AND last_copied_at < ?1)",
+                params![cutoff],
+                |r| r.get(0),
+            )?;
+            needs |= expired != 0;
+        }
+        if needs {
+            self.prune_at(mode, max_items, max_days, now)
+        } else {
+            Ok(0)
+        }
     }
 
     pub fn prune_at(
@@ -723,17 +788,18 @@ impl ClipStore {
                 "DELETE FROM clips_fts WHERE clip_id IN (SELECT id FROM clips WHERE deleted_at IS NOT NULL)",
                 [],
             )?;
-            self.cleanup_orphan_blobs()?;
+            // Orphan-file cleanup scans both blob directories; only pay it
+            // for large removals. Callers that need immediate cleanup
+            // (CLI `prune`) can call `cleanup_orphan_blobs` explicitly.
+            if total_removed >= 256 {
+                self.cleanup_orphan_blobs()?;
+            }
         }
 
         Ok(total_removed)
     }
 
-    pub fn prune_to_limit(&mut self, max_items: usize) -> Result<usize, StorageError> {
-        self.prune(RetentionMode::Count, max_items, 0)
-    }
-
-    fn cleanup_orphan_blobs(&self) -> Result<(), StorageError> {
+    pub fn cleanup_orphan_blobs(&self) -> Result<(), StorageError> {
         let mut stmt = self
             .conn
             .prepare("SELECT blob_path FROM clips WHERE deleted_at IS NULL AND blob_path IS NOT NULL")?;
@@ -776,16 +842,30 @@ impl ClipStore {
         Ok(())
     }
 
-    pub fn is_remote_event_seen(&self, object_key: &str) -> Result<bool, StorageError> {
-        let found: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT object_key FROM seen_remote_events WHERE object_key = ?1",
-                params![object_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+    /// Returns the subset of `keys` already recorded as processed, using one
+    /// query per 500-key chunk instead of one query per key.
+    pub fn seen_remote_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>, StorageError> {
+        let mut seen = std::collections::HashSet::new();
+        for chunk in keys.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT object_key FROM seen_remote_events WHERE object_key IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                seen.insert(row?);
+            }
+        }
+        Ok(seen)
     }
 
     pub fn mark_remote_event_seen(&self, object_key: &str) -> Result<(), StorageError> {
@@ -844,6 +924,24 @@ impl ClipStore {
         Ok(())
     }
 
+    fn enqueue_op(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        created_at: i64,
+        op: SyncOp,
+        blob_hash: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let evt = SyncEvent {
+            event_id: Ulid::new().to_string(),
+            device_id: device_id.to_string(),
+            device_name: device_name.to_string(),
+            created_at,
+            op,
+        };
+        self.enqueue_event(&evt, blob_hash)
+    }
+
     fn store_image_blob(
         &self,
         hash: &str,
@@ -854,6 +952,15 @@ impl ClipStore {
         let blob_abs = self.data_dir.join(&blob_rel);
         let thumb_abs = self.data_dir.join(&thumb_rel);
 
+        if blob_abs.exists() && thumb_abs.exists() {
+            // Duplicate capture: read only the PNG header for dimensions
+            // instead of fully decoding and re-encoding a thumbnail.
+            let (w, h) = ImageReader::new(Cursor::new(png_bytes))
+                .with_guessed_format()?
+                .into_dimensions()?;
+            return Ok((w, h, blob_rel, thumb_rel));
+        }
+
         let img = image::load_from_memory(png_bytes)?;
         let (w, h) = (img.width(), img.height());
 
@@ -861,12 +968,31 @@ impl ClipStore {
             fs::write(&blob_abs, png_bytes)?;
         }
         if !thumb_abs.exists() {
-            let thumb = img.resize(320, 320, FilterType::Triangle);
+            let thumb = img.thumbnail(320, 320);
             let mut buf = Cursor::new(Vec::new());
             thumb.write_to(&mut buf, ImageFormat::Png)?;
             fs::write(&thumb_abs, buf.into_inner())?;
         }
         Ok((w, h, blob_rel, thumb_rel))
+    }
+
+    fn write_fts(
+        &self,
+        clip_id: &str,
+        title: &str,
+        text_content: Option<&str>,
+        source_app: Option<&str>,
+        replace: bool,
+    ) -> Result<(), StorageError> {
+        if replace {
+            self.conn
+                .execute("DELETE FROM clips_fts WHERE clip_id = ?1", params![clip_id])?;
+        }
+        self.conn.execute(
+            "INSERT INTO clips_fts (clip_id, title, text_content, source_app) VALUES (?1, ?2, ?3, ?4)",
+            params![clip_id, title, text_content.unwrap_or(""), source_app.unwrap_or("")],
+        )?;
+        Ok(())
     }
 
     fn upsert_record(&mut self, p: UpsertParams<'_>) -> Result<ClipItem, StorageError> {
@@ -933,17 +1059,7 @@ impl ClipStore {
                     p.thumb_path,
                 ],
             )?;
-            self.conn
-                .execute("DELETE FROM clips_fts WHERE clip_id = ?1", params![existing_id])?;
-            self.conn.execute(
-                "INSERT INTO clips_fts (clip_id, title, text_content, source_app) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    existing_id,
-                    p.title,
-                    p.text_content.unwrap_or(""),
-                    p.source_app.unwrap_or("")
-                ],
-            )?;
+            self.write_fts(&existing_id, p.title, p.text_content, p.source_app, true)?;
             existing_id
         } else {
             let new_id = Ulid::new().to_string();
@@ -985,15 +1101,7 @@ impl ClipStore {
                     p.thumb_path,
                 ],
             )?;
-            self.conn.execute(
-                "INSERT INTO clips_fts (clip_id, title, text_content, source_app) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    new_id,
-                    p.title,
-                    p.text_content.unwrap_or(""),
-                    p.source_app.unwrap_or("")
-                ],
-            )?;
+            self.write_fts(&new_id, p.title, p.text_content, p.source_app, false)?;
             new_id
         };
 
@@ -1341,6 +1449,158 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|i| i.pinned && i.title == "clip-4"));
         assert!(remaining.iter().any(|i| !i.pinned && i.title == "clip-3"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn sample_png(w: u32, h: u32) -> Vec<u8> {
+        let mut buf: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> = image::ImageBuffer::new(w, h);
+        for (x, y, p) in buf.enumerate_pixels_mut() {
+            *p = image::Rgb([
+                ((x * 31 + y * 17) % 251) as u8,
+                ((x * 7 + y * 41) % 241) as u8,
+                ((x * x + y * 3) % 239) as u8,
+            ]);
+        }
+        let mut out = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(buf)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn capture_image(store: &mut ClipStore, png: Vec<u8>, ts: i64) -> ClipItem {
+        store
+            .capture_local(
+                NewClipInput {
+                    kind: ClipKind::Image,
+                    text: None,
+                    png_bytes: Some(png),
+                    source_app: None,
+                    copied_at_ms: Some(ts),
+                    pinned: false,
+                    copy_count: None,
+                },
+                "dev1",
+                "mac",
+                false,
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn image_detail_uses_thumbnail_and_full_image_on_demand() {
+        let dir = temp_dir("image-detail");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let png = sample_png(800, 600);
+        let item = capture_image(&mut store, png.clone(), 1_000);
+
+        // Duplicate capture hits the existing-blob fast path and dedups.
+        let again = capture_image(&mut store, png.clone(), 2_000);
+        assert_eq!(again.id, item.id);
+        assert_eq!(again.copy_count, 2);
+
+        let detail = store.get_detail(&item.id).unwrap().unwrap();
+        let thumb = detail
+            .thumb_data_url
+            .expect("image detail carries a thumbnail");
+        assert!(thumb.starts_with("data:image/png;base64,"));
+
+        let full = store
+            .get_image_data_url(&item.id)
+            .unwrap()
+            .expect("full image data url");
+        assert!(full.starts_with("data:image/png;base64,"));
+        assert!(
+            thumb.len() < full.len(),
+            "thumbnail ({} bytes) must be far smaller than full image ({} bytes)",
+            thumb.len(),
+            full.len()
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_batched_waits_for_batch_then_prunes_exactly() {
+        let dir = temp_dir("prune-batched");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let capture = |store: &mut ClipStore, i: i64| {
+            store
+                .capture_local(
+                    text_input_for_test(format!("clip-{i}"), 1_000_000 + i),
+                    "dev1",
+                    "mac",
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+        };
+        for i in 0..200 {
+            capture(&mut store, i);
+        }
+        // Excess (100) below the 128 batch: batched prune is a no-op.
+        assert_eq!(
+            store
+                .prune_batched(RetentionMode::Count, 100, 0)
+                .unwrap(),
+            0
+        );
+        // Excess (140) past the batch: exact prune down to the limit.
+        for i in 200..240 {
+            capture(&mut store, i);
+        }
+        assert_eq!(
+            store
+                .prune_batched(RetentionMode::Count, 100, 0)
+                .unwrap(),
+            140
+        );
+        let remaining = store
+            .query_items(&ClipQuery {
+                limit: Some(500),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(remaining.len(), 100);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn text_input_for_test(text: String, ts: i64) -> NewClipInput {
+        NewClipInput {
+            kind: ClipKind::Text,
+            text: Some(text),
+            png_bytes: None,
+            source_app: None,
+            copied_at_ms: Some(ts),
+            pinned: false,
+            copy_count: None,
+        }
+    }
+
+    #[test]
+    fn seen_remote_keys_batches_lookups() {
+        let dir = temp_dir("seen-batch");
+        let store = ClipStore::open(&dir).unwrap();
+        store
+            .mark_remote_event_seen("events/dev2/a.enc")
+            .unwrap();
+        store
+            .mark_remote_event_seen("events/dev2/b.enc")
+            .unwrap();
+        let seen = store
+            .seen_remote_keys(&[
+                "events/dev2/a.enc".to_string(),
+                "events/dev2/b.enc".to_string(),
+                "events/dev2/c.enc".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains("events/dev2/a.enc"));
+        assert!(!seen.contains("events/dev2/c.enc"));
+        assert!(store.seen_remote_keys(&[]).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(dir);
     }
