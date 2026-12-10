@@ -20,7 +20,8 @@ dev-desktop: build-frontend
     cargo run -p klip-desktop
 
 build-desktop: build-frontend
-    cd apps/desktop && bunx @tauri-apps/cli build
+    bash scripts/setup-signing.sh
+    cd apps/desktop && bunx @tauri-apps/cli build --config '{"bundle":{"macOS":{"signingIdentity":"Klip Local Self-Signed"}}}'
 
 check-win: build-frontend
     cargo xwin check --target x86_64-pc-windows-msvc --workspace
