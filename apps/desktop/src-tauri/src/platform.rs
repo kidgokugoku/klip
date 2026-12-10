@@ -39,6 +39,7 @@ mod imp {
     unsafe extern "C" {
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
         static kAXTrustedCheckOptionPrompt: CFStringRef;
+        fn CGEventSourceKeyState(state_id: CGEventSourceStateID, keycode: u16) -> bool;
     }
 
     pub fn ensure_accessibility(prompt: bool) -> bool {
@@ -177,7 +178,20 @@ mod imp {
             // is normally already true, so this returns without any delay.
             wait_frontmost(|front| front.as_deref() != Some(SELF_BUNDLE_ID));
         }
-        if let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+        // The sequential-paste hotkey (Cmd+Shift+V) is typically still
+        // physically held when we get here. A synthetic Cmd+V posted at
+        // that moment inherits the live Shift state and target apps see
+        // Cmd+Shift+V (no paste). Wait briefly for the physical V key
+        // (virtual keycode 9) to be released; returns instantly when it
+        // already is (e.g. the panel Enter path), capped at 400ms.
+        let release_deadline = std::time::Instant::now() + Duration::from_millis(400);
+        while unsafe {
+            CGEventSourceKeyState(CGEventSourceStateID::CombinedSessionState, 9)
+        } && std::time::Instant::now() < release_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             && let (Ok(down), Ok(up)) = (
                 CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true),
                 CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false),
@@ -449,6 +463,10 @@ pub fn is_panel_visible(app: &AppHandle) -> bool {
 
 pub fn active_app_name() -> Option<String> {
     imp::active_app_name()
+}
+
+pub fn capture_frontmost_app() -> Option<PreviousFocus> {
+    imp::capture_frontmost_app()
 }
 
 pub fn ensure_accessibility(prompt: bool) -> bool {

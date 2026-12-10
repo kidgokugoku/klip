@@ -436,7 +436,11 @@ fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), S
     let prev = if was_visible {
         state.previous_focus.lock().ok().and_then(|mut g| g.take())
     } else {
-        None
+        // Panel hidden: the target is whoever is frontmost right now. Capture
+        // it so the worker re-activates it before posting the paste keystroke,
+        // exactly like the panel path — posting without activation first can
+        // lose the keystroke entirely.
+        platform::capture_frontmost_app()
     };
     if was_visible {
         platform::hide_main_panel(app);

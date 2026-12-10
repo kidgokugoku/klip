@@ -226,6 +226,7 @@ fn setup_tray(
     Ok(())
 }
 
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = default_data_dir().expect("failed to resolve klip data dir");
@@ -345,11 +346,29 @@ pub fn run() {
                 show_tray_icon,
             )?;
 
-            if let Ok(shortcut) = hotkey_str.parse::<Shortcut>() {
-                let _ = app.global_shortcut().register(shortcut);
+            match hotkey_str.parse::<Shortcut>() {
+                Ok(shortcut) => {
+                    if let Err(e) = app.global_shortcut().register(shortcut) {
+                        eprintln!("[klip] failed to register toggle hotkey {hotkey_str:?}: {e}");
+                    } else {
+                        eprintln!("[klip] registered toggle hotkey {hotkey_str:?}");
+                    }
+                }
+                Err(e) => eprintln!("[klip] failed to parse toggle hotkey {hotkey_str:?}: {e}"),
             }
-            if let Ok(shortcut) = sequential_hotkey_str.parse::<Shortcut>() {
-                let _ = app.global_shortcut().register(shortcut);
+            match sequential_hotkey_str.parse::<Shortcut>() {
+                Ok(shortcut) => {
+                    if let Err(e) = app.global_shortcut().register(shortcut) {
+                        eprintln!(
+                            "[klip] failed to register sequential hotkey {sequential_hotkey_str:?}: {e}"
+                        );
+                    } else {
+                        eprintln!("[klip] registered sequential hotkey {sequential_hotkey_str:?}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[klip] failed to parse sequential hotkey {sequential_hotkey_str:?}: {e}")
+                }
             }
 
             start_clipboard_watcher(app.handle().clone(), state_for_setup.clone());
