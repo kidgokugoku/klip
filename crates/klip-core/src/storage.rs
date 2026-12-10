@@ -405,17 +405,24 @@ impl ClipStore {
             "#,
         );
 
-        let fts_match = build_fts_query(search);
-        if fts_match.is_some() {
+        let fts_queries = build_fts_queries(search);
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some((_, content_match)) = &fts_queries {
             sql.push_str(" JOIN clips_fts f ON f.clip_id = c.id ");
+            // Ids matching within title/text_content only; used to rank content
+            // hits above rows that matched solely via source_app.
+            sql.push_str(
+                " LEFT JOIN (SELECT clip_id AS content_clip_id FROM clips_fts WHERE clips_fts MATCH ?) AS content_hit ON content_hit.content_clip_id = c.id ",
+            );
+            args.push(content_match.clone().into());
         }
 
         sql.push_str(" WHERE c.deleted_at IS NULL ");
-        let mut args: Vec<rusqlite::types::Value> = Vec::new();
 
-        if let Some(m) = fts_match {
+        if let Some((m, _)) = &fts_queries {
             sql.push_str(" AND clips_fts MATCH ? ");
-            args.push(m.into());
+            args.push(m.clone().into());
         }
         if let Some(kind) = query.kind {
             sql.push_str(" AND c.kind = ? ");
@@ -425,9 +432,14 @@ impl ClipStore {
             sql.push_str(" AND c.pinned = 1 ");
         }
 
-        sql.push_str(
-            " ORDER BY c.pinned DESC, COALESCE(c.last_used_at, c.last_copied_at) DESC, c.last_copied_at DESC LIMIT ? OFFSET ? ",
-        );
+        let tier_order = if fts_queries.is_some() {
+            "content_hit.content_clip_id IS NULL ASC, "
+        } else {
+            ""
+        };
+        sql.push_str(&format!(
+            " ORDER BY {tier_order}c.pinned DESC, COALESCE(c.last_used_at, c.last_copied_at) DESC, c.last_copied_at DESC LIMIT ? OFFSET ? "
+        ));
         args.push(limit.into());
         args.push(offset.into());
 
@@ -1052,8 +1064,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Converts arbitrary user input into a safe FTS5 MATCH query using quoted prefix terms.
-fn build_fts_query(raw: &str) -> Option<String> {
+/// Converts arbitrary user input into safe FTS5 MATCH queries using quoted prefix terms.
+/// Returns (any-column match, title/text_content-only match); callers rank
+/// content hits above rows that only matched via source_app.
+fn build_fts_queries(raw: &str) -> Option<(String, String)> {
     let tokens: Vec<String> = raw
         .split_whitespace()
         .filter_map(|part| {
@@ -1064,14 +1078,20 @@ fn build_fts_query(raw: &str) -> Option<String> {
             if cleaned.is_empty() {
                 None
             } else {
-                Some(format!("\"{cleaned}\"*"))
+                Some(cleaned)
             }
         })
         .collect();
     if tokens.is_empty() {
         None
     } else {
-        Some(tokens.join(" AND "))
+        let joined = tokens
+            .iter()
+            .map(|t| format!("\"{t}\"*"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let content = format!("{{title text_content}} : ({joined})");
+        Some((joined, content))
     }
 }
 
@@ -1143,6 +1163,62 @@ mod tests {
         assert!(store.toggle_pin(&item1.id, "dev1", "mac", true).unwrap().unwrap());
         let cleared = store.clear_unpinned("dev1", "mac", true).unwrap();
         assert_eq!(cleared, 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_ranks_content_matches_above_source_app_matches() {
+        let dir = temp_dir("search-tier");
+        let mut store = ClipStore::open(&dir).unwrap();
+
+        let capture = |store: &mut ClipStore, text: &str, app: &str, ts: i64| {
+            store
+                .capture_local(
+                    NewClipInput {
+                        kind: ClipKind::Text,
+                        text: Some(text.into()),
+                        png_bytes: None,
+                        source_app: Some(app.into()),
+                        copied_at_ms: Some(ts),
+                        pinned: false,
+                        copy_count: None,
+                    },
+                    "dev1",
+                    "mac",
+                    false,
+                )
+                .unwrap()
+                .unwrap()
+                .id
+        };
+
+        // Content hit, older than the source-only hit below.
+        let content = capture(&mut store, "discussing tern in depth", "Other", 1_000);
+        let source_only = capture(&mut store, "unrelated note", "Tern", 3_000);
+        let _unrelated = capture(&mut store, "nothing relevant", "Ghostty", 4_000);
+
+        let hits = store
+            .query_items(&ClipQuery {
+                search: Some("Tern".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, [content.as_str(), source_only.as_str()]);
+
+        // Multi-token: every token must match within title/text_content for the
+        // content tier; "world" only via source_app ranks below despite being newer.
+        let both_content = capture(&mut store, "tern world tour", "Other", 500);
+        let split_hit = capture(&mut store, "tern stuff", "WorldApp", 2_000);
+        let hits = store
+            .query_items(&ClipQuery {
+                search: Some("tern world".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, [both_content.as_str(), split_hit.as_str()]);
 
         let _ = fs::remove_dir_all(dir);
     }

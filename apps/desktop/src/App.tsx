@@ -604,6 +604,11 @@ export function App() {
                         <Pin size={11} />
                       </span>
                     </Show>
+                    <Show when={item.sourceApp}>
+                      <span class="row-source" title={item.sourceApp ?? undefined}>
+                        {item.sourceApp}
+                      </span>
+                    </Show>
                     <span>
                       {formatRelativeTime(item.lastUsedAt ?? item.lastCopiedAt)}
                     </span>

@@ -211,6 +211,13 @@ body,
   flex-shrink: 0;
 }
 
+.row-source {
+  max-width: 90px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .pin-mark {
   color: var(--accent);
   display: flex;
