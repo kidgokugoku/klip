@@ -185,11 +185,10 @@ fn setup_tray(
     visible: bool,
 ) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("show", "Open Klip").build(app)?;
-    let sync_item = MenuItemBuilder::with_id("sync", "Sync R2 Now").build(app)?;
     let update_item = MenuItemBuilder::with_id("check-updates", "Check for Updates...").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
     let menu = MenuBuilder::new(app)
-        .items(&[&show_item, &sync_item, &update_item, &quit_item])
+        .items(&[&show_item, &update_item, &quit_item])
         .build()?;
 
     let mut builder = TrayIconBuilder::with_id("klip-tray").menu(&menu).tooltip("Klip");
@@ -200,13 +199,6 @@ fn setup_tray(
     let tray = builder
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "show" => platform::show_main_panel(app_handle, &state),
-            "sync" => {
-                let st = state.clone();
-                let ah = app_handle.clone();
-                std::thread::spawn(move || {
-                    let _ = commands::run_sync_cycle(&ah, &st);
-                });
-            }
             "check-updates" => {
                 let st = state.clone();
                 let us = updater_state.clone();

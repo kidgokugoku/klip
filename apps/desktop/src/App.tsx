@@ -6,6 +6,7 @@ import {
   Link2,
   Pin,
   Search,
+  Settings as SettingsIcon,
 } from "lucide-solid";
 import {
   For,
@@ -79,6 +80,7 @@ export function App() {
   const [autoSyncSecs, setAutoSyncSecs] = createSignal(300);
   const [pushLatest, setPushLatest] = createSignal(true);
   const [busy, setBusy] = createSignal(false);
+  const [syncFeedback, setSyncFeedback] = createSignal<string | null>(null);
 
   let searchInputRef: HTMLInputElement | undefined;
   let rowRefs: HTMLDivElement[] = [];
@@ -91,9 +93,10 @@ export function App() {
     setTimeout(() => setStatusFlash(null), 3000);
   }
 
-  function openSettings(tab: "general" | "sync") {
+  function openSettings() {
     setActionsOpen(false);
-    setSettingsTab(tab);
+    setSyncFeedback(null);
+    setSettingsTab("general");
     setSettingsOpen(true);
     void refreshSettings();
     void refreshSyncStatus();
@@ -279,15 +282,16 @@ export function App() {
   }
 
   async function handleSyncNow() {
-    setActionsOpen(false);
+    if (!syncStatus()?.enabled || busy()) return;
+    setSyncFeedback(null);
     setBusy(true);
     try {
       const rep = await invoke<SyncReport>("sync_now");
       await refreshItems(true);
       await refreshSyncStatus();
-      flash(`Synced ↑${rep.uploadedEvents} ↓${rep.downloadedEvents}`);
+      setSyncFeedback(`Synced ↑${rep.uploadedEvents} ↓${rep.downloadedEvents}`);
     } catch (e) {
-      flash(String(e));
+      setSyncFeedback(String(e));
     } finally {
       setBusy(false);
     }
@@ -351,6 +355,8 @@ export function App() {
 
   async function handleSaveSync(e: SubmitEvent) {
     e.preventDefault();
+    if (busy()) return;
+    setSyncFeedback(null);
     setBusy(true);
     try {
       const rep = await invoke<SyncReport>("setup_sync", {
@@ -366,14 +372,13 @@ export function App() {
           pushLatestToClipboard: pushLatest(),
         },
       });
-      setSettingsOpen(false);
       setSecretAccessKey("");
       setPassphrase("");
       await refreshItems(true);
       await refreshSyncStatus();
-      flash(`R2 connected (↑${rep.uploadedEvents} ↓${rep.downloadedEvents})`);
+      setSyncFeedback(`R2 connected (↑${rep.uploadedEvents} ↓${rep.downloadedEvents})`);
     } catch (err) {
-      flash(String(err));
+      setSyncFeedback(String(err));
     } finally {
       setBusy(false);
     }
@@ -388,7 +393,7 @@ export function App() {
 
     if (mod && e.key === ",") {
       e.preventDefault();
-      openSettings("general");
+      openSettings();
       return;
     }
 
@@ -584,13 +589,13 @@ export function App() {
           <option value="pinned">Pinned</option>
         </select>
         <button
-          class="sync-pill"
+          class="settings-button"
           type="button"
-          onClick={() => openSettings(syncStatus()?.enabled ? "general" : "sync")}
+          onClick={openSettings}
           title="Settings"
+          aria-label="Settings"
         >
-          <span class={syncDotClass()} />
-          <span>{syncStatus()?.enabled ? "R2" : "Local"}</span>
+          <SettingsIcon size={15} aria-hidden="true" />
         </button>
       </div>
 
@@ -839,13 +844,6 @@ export function App() {
               <kbd>{MOD_KEY}⌫</kbd>
             </button>
             <div class="menu-sep" />
-            <button
-              class="menu-item"
-              type="button"
-              onClick={() => void handleSyncNow()}
-            >
-              <span>Sync R2 Now</span>
-            </button>
             <Show
               when={updateStatus()?.available}
               fallback={
@@ -870,7 +868,7 @@ export function App() {
             <button
               class="menu-item"
               type="button"
-              onClick={() => openSettings("general")}
+              onClick={() => openSettings()}
             >
               <span>Settings...</span>
               <kbd>{MOD_KEY},</kbd>
@@ -1066,6 +1064,31 @@ export function App() {
                 style={{ display: "flex", "flex-direction": "column", gap: "10px" }}
                 onSubmit={handleSaveSync}
               >
+                <div class="sync-status">
+                  <span class={syncDotClass()} aria-hidden="true" />
+                  <span>
+                    {!syncStatus()?.enabled
+                      ? "Not configured"
+                      : syncStatus()?.lastError
+                        ? "Sync error"
+                        : syncStatus()?.pendingEvents
+                          ? `${syncStatus()?.pendingEvents} pending`
+                          : "Connected"}
+                  </span>
+                  <Show when={syncStatus()?.enabled}>
+                    <button
+                      class="btn"
+                      type="button"
+                      disabled={busy()}
+                      onClick={() => void handleSyncNow()}
+                    >
+                      Sync Now
+                    </button>
+                  </Show>
+                </div>
+                <Show when={syncFeedback()}>
+                  <div class="sync-feedback" role="status">{syncFeedback()}</div>
+                </Show>
                 <div class="field">
                   <label>Endpoint</label>
                   <input

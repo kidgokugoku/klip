@@ -93,7 +93,7 @@ body,
   cursor: pointer;
 }
 
-.sync-pill {
+.settings-button {
   -webkit-app-region: no-drag;
   display: flex;
   align-items: center;
@@ -107,9 +107,27 @@ body,
   cursor: pointer;
 }
 
-.sync-pill:hover {
+.settings-button:hover {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.sync-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.sync-status .btn {
+  margin-left: auto;
+}
+
+.sync-feedback {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  font-size: 12px;
 }
 
 .dot {
@@ -453,6 +471,8 @@ kbd {
 
 .modal {
   width: 440px;
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 12px;
