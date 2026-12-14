@@ -452,14 +452,8 @@ impl ClipStore {
         let fts_queries = build_fts_queries(search);
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
 
-        if let Some((_, content_match)) = &fts_queries {
+        if fts_queries.is_some() {
             sql.push_str(" JOIN clips_fts f ON f.clip_id = c.id ");
-            // Ids matching within title/text_content only; used to rank content
-            // hits above rows that matched solely via source_app.
-            sql.push_str(
-                " LEFT JOIN (SELECT clip_id AS content_clip_id FROM clips_fts WHERE clips_fts MATCH ?) AS content_hit ON content_hit.content_clip_id = c.id ",
-            );
-            args.push(content_match.clone().into());
         }
 
         sql.push_str(" WHERE c.deleted_at IS NULL ");
@@ -476,8 +470,11 @@ impl ClipStore {
             sql.push_str(" AND c.pinned = 1 ");
         }
 
-        let tier_order = if fts_queries.is_some() {
-            "content_hit.content_clip_id IS NULL ASC, "
+        let tier_order = if let Some((_, content_match)) = fts_queries {
+            // An uncorrelated IN builds the content-hit set once. A LEFT JOIN
+            // against the FTS query can rescan it for every outer match.
+            args.push(content_match.into());
+            "CASE WHEN f.clip_id IN (SELECT clip_id FROM clips_fts WHERE clips_fts MATCH ?) THEN 0 ELSE 1 END, "
         } else {
             ""
         };
@@ -1314,6 +1311,37 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, [content.as_str(), source_only.as_str()]);
+
+        // Content still wins the first page even when the source-only hit is pinned.
+        assert!(
+            store
+                .toggle_pin(&source_only, "dev1", "mac", false)
+                .unwrap()
+                .unwrap()
+        );
+        for (offset, expected) in [(0, &content), (1, &source_only)] {
+            let page = store
+                .query_items(&ClipQuery {
+                    search: Some("tern".into()),
+                    kind: Some(ClipKind::Text),
+                    limit: Some(1),
+                    offset: Some(offset),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(&page[0].id, expected);
+        }
+        let pinned = store
+            .query_items(&ClipQuery {
+                search: Some("tern".into()),
+                kind: Some(ClipKind::Text),
+                pinned_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, source_only);
 
         // Multi-token: every token must match within title/text_content for the
         // content tier; "world" only via source_app ranks below despite being newer.
