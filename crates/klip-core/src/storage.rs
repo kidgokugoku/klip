@@ -11,9 +11,7 @@ use ulid::Ulid;
 
 use crate::classify::{classify_text, compact_title};
 use crate::config::RetentionMode;
-use crate::model::{
-    ClipDetail, ClipItem, ClipKind, ClipQuery, NewClipInput, SyncEvent, SyncOp,
-};
+use crate::model::{ClipDetail, ClipItem, ClipKind, ClipQuery, NewClipInput, SyncEvent, SyncOp};
 
 const CLIP_SELECT_WITH_TEXT: &str = r#"
             SELECT id, content_hash, kind, title, preview_text, color_css,
@@ -54,10 +52,13 @@ impl ClipStore {
         let db_path = data_dir.join("klip.sqlite");
         let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Amortize checkpoints over bursts of captures and their index writes.
+        conn.pragma_update(None, "wal_autocheckpoint", 4096)?;
+        conn.pragma_update(None, "cache_size", -8192)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
-        let store = Self {
+        let mut store = Self {
             data_dir: data_dir.to_path_buf(),
             blobs_dir,
             conn,
@@ -74,8 +75,11 @@ impl ClipStore {
         &self.blobs_dir
     }
 
-    fn migrate(&self) -> Result<(), StorageError> {
-        self.conn.execute_batch(
+    fn migrate(&mut self) -> Result<(), StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS clips (
                 id TEXT PRIMARY KEY,
@@ -105,18 +109,6 @@ impl ClipStore {
 
             CREATE INDEX IF NOT EXISTS idx_clips_order
                 ON clips (deleted_at, pinned DESC, last_copied_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_clips_kind
-                ON clips (deleted_at, kind, pinned DESC, last_copied_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_clips_effective
-                ON clips (deleted_at, pinned DESC, (COALESCE(last_used_at, last_copied_at)) DESC, last_copied_at DESC);
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(
-                clip_id UNINDEXED,
-                title,
-                text_content,
-                source_app,
-                tokenize = 'unicode61'
-            );
 
             CREATE TABLE IF NOT EXISTS pending_events (
                 event_id TEXT PRIMARY KEY,
@@ -137,18 +129,94 @@ impl ClipStore {
             "#,
         )?;
 
-        if !self.has_column("clips", "last_used_at")? {
-            self.conn
-                .execute("ALTER TABLE clips ADD COLUMN last_used_at INTEGER", [])?;
+        let has_column = |name: &str| {
+            tx.prepare("SELECT 1 FROM pragma_table_info('clips') WHERE name = ?")?
+                .exists([name])
+        };
+        if !has_column("last_used_at")? {
+            tx.execute("ALTER TABLE clips ADD COLUMN last_used_at INTEGER", [])?;
         }
-        Ok(())
-    }
+        // An implicit SQLite rowid can change during VACUUM. Persist a stable
+        // document number and rebuild once from live rows, including old stores
+        // whose FTS rows were missing or out of sync with their source apps.
+        if !has_column("search_id")? {
+            tx.execute_batch(
+                r#"
+                ALTER TABLE clips ADD COLUMN search_id INTEGER;
+                DROP INDEX IF EXISTS idx_clips_kind;
+                UPDATE clips SET search_id = rowid;
+                CREATE VIRTUAL TABLE clip_search USING fts5(
+                    title, text_content, source_app, tokenize = 'unicode61',
+                    content = '', contentless_delete = 1
+                );
+                INSERT INTO clip_search(rowid, title, text_content, source_app)
+                    SELECT search_id, title, text_content, source_app
+                    FROM clips WHERE deleted_at IS NULL;
+                DROP TABLE IF EXISTS clips_fts;
 
-    fn has_column(&self, table: &str, column: &str) -> Result<bool, StorageError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name FROM pragma_table_info(?1) WHERE name = ?2")?;
-        Ok(stmt.exists(params![table, column])?)
+                CREATE TABLE clip_counts (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    total INTEGER NOT NULL CHECK(total >= 0),
+                    unpinned INTEGER NOT NULL CHECK(unpinned BETWEEN 0 AND total)
+                );
+                INSERT INTO clip_counts
+                SELECT 1, COUNT(*), COUNT(*) FILTER (WHERE pinned = 0)
+                FROM clips WHERE deleted_at IS NULL;
+                "#,
+            )?;
+        }
+        tx.execute_batch(
+            r#"
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_clips_search_id ON clips(search_id);
+            CREATE INDEX IF NOT EXISTS idx_clips_effective
+                ON clips (deleted_at, pinned DESC, COALESCE(last_used_at, last_copied_at) DESC, last_copied_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clips_kind_effective
+                ON clips (deleted_at, kind, pinned DESC, COALESCE(last_used_at, last_copied_at) DESC, last_copied_at DESC);
+
+            -- Retention and panel refresh run after every capture. Keep these
+            -- counts in the same transaction, even for writes from the CLI.
+            CREATE TRIGGER IF NOT EXISTS clips_count_insert AFTER INSERT ON clips
+            WHEN new.deleted_at IS NULL
+            BEGIN
+                UPDATE clip_counts SET total = total + 1, unpinned = unpinned + (new.pinned = 0);
+            END;
+            CREATE TRIGGER IF NOT EXISTS clips_count_update AFTER UPDATE OF pinned, deleted_at ON clips
+            WHEN (old.deleted_at IS NULL) != (new.deleted_at IS NULL) OR old.pinned != new.pinned
+            BEGIN
+                UPDATE clip_counts SET
+                    total = total + (new.deleted_at IS NULL) - (old.deleted_at IS NULL),
+                    unpinned = unpinned + (new.deleted_at IS NULL AND new.pinned = 0)
+                                        - (old.deleted_at IS NULL AND old.pinned = 0);
+            END;
+            CREATE TRIGGER IF NOT EXISTS clips_delete AFTER DELETE ON clips
+            WHEN old.deleted_at IS NULL
+            BEGIN
+                DELETE FROM clip_search WHERE rowid = old.search_id;
+                UPDATE clip_counts SET total = total - 1, unpinned = unpinned - (old.pinned = 0);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS clips_search_insert AFTER INSERT ON clips
+            BEGIN
+                UPDATE clips SET search_id = (SELECT IFNULL(MAX(search_id), 0) + 1 FROM clips)
+                WHERE rowid = new.rowid;
+                INSERT INTO clip_search(rowid, title, text_content, source_app)
+                SELECT search_id, title, text_content, source_app FROM clips
+                WHERE rowid = new.rowid AND deleted_at IS NULL;
+            END;
+            CREATE TRIGGER IF NOT EXISTS clips_search_update
+            AFTER UPDATE OF deleted_at, title, text_content, source_app ON clips
+            WHEN old.deleted_at IS NOT new.deleted_at OR old.source_app IS NOT new.source_app
+              OR old.title IS NOT new.title OR old.text_content IS NOT new.text_content
+            BEGIN
+                DELETE FROM clip_search WHERE rowid = old.search_id;
+                INSERT INTO clip_search(rowid, title, text_content, source_app)
+                SELECT new.search_id, new.title, new.text_content, new.source_app
+                WHERE new.deleted_at IS NULL;
+            END;
+            "#,
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn now_ms() -> i64 {
@@ -197,90 +265,109 @@ impl ClipStore {
         precomputed_hash: Option<String>,
     ) -> Result<Option<ClipItem>, StorageError> {
         let now = input.copied_at_ms.unwrap_or_else(Self::now_ms);
-        let (content_hash, kind, title, preview_text, text_content, color_css, char_count, word_count, image_width, image_height, byte_size, blob_path, thumb_path, blob_hash) =
-            match input.kind {
-                ClipKind::Image => {
-                    let png = input
-                        .png_bytes
-                        .filter(|b| !b.is_empty())
-                        .ok_or_else(|| StorageError::InvalidInput("empty image bytes".into()))?;
-                    let hash = precomputed_hash.unwrap_or_else(|| sha256_hex(&png));
-                    let (w, h, b_rel, t_rel) = self.store_image_blob(&hash, &png)?;
-                    let title = format!("Image ({w}×{h})");
-                    (
-                        hash.clone(),
-                        ClipKind::Image,
-                        title,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(w),
-                        Some(h),
-                        png.len() as u64,
-                        Some(b_rel),
-                        Some(t_rel),
-                        Some(hash),
-                    )
-                }
-                _ => {
-                    let raw = input
-                        .text
-                        .filter(|t| !t.trim().is_empty())
-                        .ok_or_else(|| StorageError::InvalidInput("empty text".into()))?;
-                    let hash = precomputed_hash.unwrap_or_else(|| sha256_hex(raw.as_bytes()));
-                    let classified = classify_text(&raw);
-                    let byte_size = raw.len() as u64;
-                    (
-                        hash,
-                        classified.kind,
-                        if classified.title.is_empty() {
-                            compact_title(&raw, 120)
-                        } else {
-                            classified.title
-                        },
-                        Some(classified.preview_text),
-                        Some(raw),
-                        classified.color_css,
-                        Some(classified.char_count),
-                        Some(classified.word_count),
-                        None,
-                        None,
-                        byte_size,
-                        None,
-                        None,
-                        None,
-                    )
-                }
-            };
-
-        let item = self.upsert_record(UpsertParams {
-            content_hash: &content_hash,
+        let (
+            content_hash,
             kind,
-            title: &title,
-            preview_text: preview_text.as_deref(),
-            text_content: text_content.as_deref(),
-            color_css: color_css.as_deref(),
-            source_app: input.source_app.as_deref(),
-            source_device: device_name,
+            title,
+            preview_text,
+            text_content,
+            color_css,
             char_count,
             word_count,
             image_width,
             image_height,
             byte_size,
-            copy_count_delta: input.copy_count.unwrap_or(1),
-            pinned: input.pinned,
-            first_copied_at: now,
-            last_copied_at: now,
-            updated_at: now,
-            blob_path: blob_path.as_deref(),
-            thumb_path: thumb_path.as_deref(),
-            is_remote: false,
-        })?;
+            blob_path,
+            thumb_path,
+            blob_hash,
+        ) = match input.kind {
+            ClipKind::Image => {
+                let png = input
+                    .png_bytes
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| StorageError::InvalidInput("empty image bytes".into()))?;
+                let hash = precomputed_hash.unwrap_or_else(|| sha256_hex(&png));
+                let (w, h, b_rel, t_rel) = self.store_image_blob(&hash, &png)?;
+                let title = format!("Image ({w}×{h})");
+                (
+                    hash.clone(),
+                    ClipKind::Image,
+                    title,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(w),
+                    Some(h),
+                    png.len() as u64,
+                    Some(b_rel),
+                    Some(t_rel),
+                    Some(hash),
+                )
+            }
+            _ => {
+                let raw = input
+                    .text
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| StorageError::InvalidInput("empty text".into()))?;
+                let hash = precomputed_hash.unwrap_or_else(|| sha256_hex(raw.as_bytes()));
+                let classified = classify_text(&raw);
+                let byte_size = raw.len() as u64;
+                (
+                    hash,
+                    classified.kind,
+                    if classified.title.is_empty() {
+                        compact_title(&raw, 120)
+                    } else {
+                        classified.title
+                    },
+                    Some(classified.preview_text),
+                    Some(raw),
+                    classified.color_css,
+                    Some(classified.char_count),
+                    Some(classified.word_count),
+                    None,
+                    None,
+                    byte_size,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+
+        let tx = self.conn.transaction()?;
+        let item = Self::upsert_record(
+            &tx,
+            UpsertParams {
+                content_hash: &content_hash,
+                kind,
+                title: &title,
+                preview_text: preview_text.as_deref(),
+                text_content: text_content.as_deref(),
+                color_css: color_css.as_deref(),
+                source_app: input.source_app.as_deref(),
+                source_device: device_name,
+                char_count,
+                word_count,
+                image_width,
+                image_height,
+                byte_size,
+                copy_count_delta: input.copy_count.unwrap_or(1),
+                pinned: input.pinned,
+                first_copied_at: now,
+                last_copied_at: now,
+                updated_at: now,
+                blob_path: blob_path.as_deref(),
+                thumb_path: thumb_path.as_deref(),
+                is_remote: false,
+            },
+        )?;
 
         if queue_sync {
-            self.enqueue_op(
+            Self::enqueue_op(
+                &tx,
                 device_id,
                 device_name,
                 now,
@@ -302,6 +389,7 @@ impl ClipStore {
             )?;
         }
 
+        tx.commit()?;
         Ok(Some(item))
     }
 
@@ -341,72 +429,84 @@ impl ClipStore {
                     return Ok(None);
                 }
 
-                let (title, preview_text, color_css, char_count, word_count, blob_path, thumb_path, w, h) =
-                    match kind {
-                        ClipKind::Image => {
-                            let (w, h, b_rel, t_rel) = if let Some(png) = blob_png {
-                                let hash = blob_hash.as_deref().unwrap_or(content_hash);
-                                self.store_image_blob(hash, png)?
-                            } else {
-                                (
-                                    image_width.unwrap_or(0),
-                                    image_height.unwrap_or(0),
-                                    String::new(),
-                                    String::new(),
-                                )
-                            };
-                            (
-                                format!("Image ({w}×{h})"),
-                                None,
-                                None,
-                                None,
-                                None,
-                                if b_rel.is_empty() { None } else { Some(b_rel) },
-                                if t_rel.is_empty() { None } else { Some(t_rel) },
-                                Some(w),
-                                Some(h),
-                            )
-                        }
-                        _ => {
-                            let raw = text.as_deref().unwrap_or("");
-                            let c = classify_text(raw);
-                            (
-                                c.title,
-                                Some(c.preview_text),
-                                c.color_css,
-                                Some(c.char_count),
-                                Some(c.word_count),
-                                None,
-                                None,
-                                None,
-                                None,
-                            )
-                        }
-                    };
-
-                let item = self.upsert_record(UpsertParams {
-                    content_hash,
-                    kind: *kind,
-                    title: &title,
-                    preview_text: preview_text.as_deref(),
-                    text_content: text.as_deref(),
-                    color_css: color_css.as_deref(),
-                    source_app: source_app.as_deref(),
-                    source_device: &event.device_name,
+                let (
+                    title,
+                    preview_text,
+                    color_css,
                     char_count,
                     word_count,
-                    image_width: w,
-                    image_height: h,
-                    byte_size: *byte_size,
-                    copy_count_delta: *copy_count,
-                    pinned: *pinned,
-                    first_copied_at: *first_copied_at,
-                    last_copied_at: *last_copied_at,
-                    updated_at: event.created_at,
-                    blob_path: blob_path.as_deref(),
-                    thumb_path: thumb_path.as_deref(),
-                    is_remote: true,
-                })?;
+                    blob_path,
+                    thumb_path,
+                    w,
+                    h,
+                ) = match kind {
+                    ClipKind::Image => {
+                        let (w, h, b_rel, t_rel) = if let Some(png) = blob_png {
+                            let hash = blob_hash.as_deref().unwrap_or(content_hash);
+                            self.store_image_blob(hash, png)?
+                        } else {
+                            (
+                                image_width.unwrap_or(0),
+                                image_height.unwrap_or(0),
+                                String::new(),
+                                String::new(),
+                            )
+                        };
+                        (
+                            format!("Image ({w}×{h})"),
+                            None,
+                            None,
+                            None,
+                            None,
+                            if b_rel.is_empty() { None } else { Some(b_rel) },
+                            if t_rel.is_empty() { None } else { Some(t_rel) },
+                            Some(w),
+                            Some(h),
+                        )
+                    }
+                    _ => {
+                        let raw = text.as_deref().unwrap_or("");
+                        let c = classify_text(raw);
+                        (
+                            c.title,
+                            Some(c.preview_text),
+                            c.color_css,
+                            Some(c.char_count),
+                            Some(c.word_count),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                };
+
+                let item = Self::upsert_record(
+                    &self.conn,
+                    UpsertParams {
+                        content_hash,
+                        kind: *kind,
+                        title: &title,
+                        preview_text: preview_text.as_deref(),
+                        text_content: text.as_deref(),
+                        color_css: color_css.as_deref(),
+                        source_app: source_app.as_deref(),
+                        source_device: &event.device_name,
+                        char_count,
+                        word_count,
+                        image_width: w,
+                        image_height: h,
+                        byte_size: *byte_size,
+                        copy_count_delta: *copy_count,
+                        pinned: *pinned,
+                        first_copied_at: *first_copied_at,
+                        last_copied_at: *last_copied_at,
+                        updated_at: event.created_at,
+                        blob_path: blob_path.as_deref(),
+                        thumb_path: thumb_path.as_deref(),
+                        is_remote: true,
+                    },
+                )?;
                 Ok(Some(item))
             }
             SyncOp::SetPin {
@@ -453,13 +553,13 @@ impl ClipStore {
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
 
         if fts_queries.is_some() {
-            sql.push_str(" JOIN clips_fts f ON f.clip_id = c.id ");
+            sql.push_str(" JOIN clip_search f ON f.rowid = c.search_id ");
         }
 
         sql.push_str(" WHERE c.deleted_at IS NULL ");
 
         if let Some((m, _)) = &fts_queries {
-            sql.push_str(" AND clips_fts MATCH ? ");
+            sql.push_str(" AND clip_search MATCH ? ");
             args.push(m.clone().into());
         }
         if let Some(kind) = query.kind {
@@ -474,12 +574,12 @@ impl ClipStore {
             // An uncorrelated IN builds the content-hit set once. A LEFT JOIN
             // against the FTS query can rescan it for every outer match.
             args.push(content_match.into());
-            "CASE WHEN f.clip_id IN (SELECT clip_id FROM clips_fts WHERE clips_fts MATCH ?) THEN 0 ELSE 1 END, "
+            "CASE WHEN f.rowid IN (SELECT rowid FROM clip_search WHERE clip_search MATCH ?) THEN 0 ELSE 1 END, "
         } else {
             ""
         };
         sql.push_str(&format!(
-            " ORDER BY {tier_order}c.pinned DESC, COALESCE(c.last_used_at, c.last_copied_at) DESC, c.last_copied_at DESC LIMIT ? OFFSET ? "
+            " ORDER BY {tier_order}c.pinned DESC, COALESCE(c.last_used_at, c.last_copied_at) DESC, c.last_copied_at DESC, c.rowid LIMIT ? OFFSET ? "
         ));
         args.push(limit.into());
         args.push(offset.into());
@@ -556,6 +656,18 @@ impl ClipStore {
         Ok(res)
     }
 
+    /// Look up an active clip without depending on where it appears in the panel.
+    pub fn id_by_hash(&self, hash: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM clips WHERE content_hash = ? AND deleted_at IS NULL",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Records that the user pasted/copied this item, so the list can float it
     /// to the top. Deliberately leaves `updated_at` alone: it is the
     /// conflict-resolution clock for synced pin/delete operations.
@@ -574,37 +686,35 @@ impl ClipStore {
         device_name: &str,
         queue_sync: bool,
     ) -> Result<Option<bool>, StorageError> {
-        let row: Option<(String, i64)> = self
-            .conn
+        let tx = self.conn.transaction()?;
+        let now = Self::now_ms();
+        let changed: Option<(String, bool)> = tx
             .query_row(
-                "SELECT content_hash, pinned FROM clips WHERE id = ?1 AND deleted_at IS NULL",
-                params![id],
+                "UPDATE clips SET pinned = NOT pinned, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL RETURNING content_hash, pinned",
+                params![id, now],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((content_hash, cur_pin)) = row else {
+        let Some((content_hash, pinned)) = changed else {
             return Ok(None);
         };
-        let new_pin = cur_pin == 0;
-        let now = Self::now_ms();
-        self.conn.execute(
-            "UPDATE clips SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, new_pin as i64, now],
-        )?;
         if queue_sync {
-            self.enqueue_op(
+            Self::enqueue_op(
+                &tx,
                 device_id,
                 device_name,
                 now,
                 SyncOp::SetPin {
                     content_hash,
-                    pinned: new_pin,
+                    pinned,
                     updated_at: now,
                 },
                 None,
             )?;
         }
-        Ok(Some(new_pin))
+        tx.commit()?;
+        Ok(Some(pinned))
     }
 
     pub fn delete_item(
@@ -614,27 +724,22 @@ impl ClipStore {
         device_name: &str,
         queue_sync: bool,
     ) -> Result<bool, StorageError> {
-        let content_hash: Option<String> = self
-            .conn
+        let tx = self.conn.transaction()?;
+        let now = Self::now_ms();
+        let content_hash = tx
             .query_row(
-                "SELECT content_hash FROM clips WHERE id = ?1 AND deleted_at IS NULL",
-                params![id],
+                "UPDATE clips SET deleted_at = ?2, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL RETURNING content_hash",
+                params![id, now],
                 |r| r.get(0),
             )
             .optional()?;
         let Some(content_hash) = content_hash else {
             return Ok(false);
         };
-        let now = Self::now_ms();
-        self.conn.execute(
-            "UPDATE clips SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
-            params![id, now],
-        )?;
-        self.conn
-            .execute("DELETE FROM clips_fts WHERE clip_id = ?1", params![id])?;
-
         if queue_sync {
-            self.enqueue_op(
+            Self::enqueue_op(
+                &tx,
                 device_id,
                 device_name,
                 now,
@@ -645,6 +750,7 @@ impl ClipStore {
                 None,
             )?;
         }
+        tx.commit()?;
         Ok(true)
     }
 
@@ -654,41 +760,33 @@ impl ClipStore {
         device_name: &str,
         queue_sync: bool,
     ) -> Result<usize, StorageError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, content_hash FROM clips WHERE deleted_at IS NULL AND pinned = 0")?;
-        let targets: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        drop(stmt);
-
-        let now = Self::now_ms();
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE clips SET deleted_at = ?1, updated_at = ?1 WHERE deleted_at IS NULL AND pinned = 0",
-            params![now],
-        )?;
-        tx.execute(
-            "DELETE FROM clips_fts WHERE clip_id IN (SELECT id FROM clips WHERE deleted_at IS NOT NULL)",
-            [],
-        )?;
-        tx.commit()?;
-
-        if queue_sync {
-            for (_, content_hash) in &targets {
-                self.enqueue_op(
+        let now = Self::now_ms();
+        let sql = "UPDATE clips SET deleted_at = ?1, updated_at = ?1
+                   WHERE deleted_at IS NULL AND pinned = 0";
+        let count = if queue_sync {
+            let mut stmt = tx.prepare(&format!("{sql} RETURNING content_hash"))?;
+            let mut count = 0;
+            for hash in stmt.query_map([now], |r| r.get(0))? {
+                Self::enqueue_op(
+                    &tx,
                     device_id,
                     device_name,
                     now,
                     SyncOp::Delete {
-                        content_hash: content_hash.clone(),
+                        content_hash: hash?,
                         deleted_at: now,
                     },
                     None,
                 )?;
+                count += 1;
             }
-        }
-        Ok(targets.len())
+            count
+        } else {
+            tx.execute(sql, [now])?
+        };
+        tx.commit()?;
+        Ok(count)
     }
 
     pub fn prune(
@@ -712,12 +810,11 @@ impl ClipStore {
         let now = Self::now_ms();
         let mut needs = false;
         if matches!(mode, RetentionMode::Count | RetentionMode::Both) && max_items > 0 {
-            let count: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM clips WHERE deleted_at IS NULL AND pinned = 0",
-                [],
-                |r| r.get(0),
-            )?;
-            needs |= count > max_items as i64 + 128;
+            let count = self
+                .conn
+                .prepare_cached("SELECT unpinned FROM clip_counts")?
+                .query_row([], |r| r.get::<_, i64>(0))? as usize;
+            needs |= count > max_items.saturating_add(128);
         }
         if matches!(mode, RetentionMode::Days | RetentionMode::Both) && max_days > 0 {
             let cutoff = now - i64::from(max_days) * 86_400_000;
@@ -742,11 +839,14 @@ impl ClipStore {
         max_days: u32,
         now_ms: i64,
     ) -> Result<usize, StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut total_removed = 0usize;
 
         if matches!(mode, RetentionMode::Days | RetentionMode::Both) && max_days > 0 {
             let cutoff = now_ms - i64::from(max_days) * 86_400_000;
-            let removed = self.conn.execute(
+            let removed = tx.execute(
                 r#"
                 UPDATE clips SET deleted_at = ?1, updated_at = ?1
                 WHERE deleted_at IS NULL AND pinned = 0 AND last_copied_at < ?2
@@ -757,14 +857,12 @@ impl ClipStore {
         }
 
         if matches!(mode, RetentionMode::Count | RetentionMode::Both) && max_items > 0 {
-            let count: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM clips WHERE deleted_at IS NULL AND pinned = 0",
-                [],
-                |r| r.get(0),
-            )?;
-            if count as usize > max_items {
-                let excess = (count as usize - max_items) as i64;
-                let removed = self.conn.execute(
+            let count = tx.query_row("SELECT unpinned FROM clip_counts", [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize;
+            if count > max_items {
+                let excess = (count - max_items) as i64;
+                let removed = tx.execute(
                     r#"
                     UPDATE clips SET deleted_at = ?1, updated_at = ?1
                     WHERE id IN (
@@ -780,17 +878,9 @@ impl ClipStore {
             }
         }
 
-        if total_removed > 0 {
-            self.conn.execute(
-                "DELETE FROM clips_fts WHERE clip_id IN (SELECT id FROM clips WHERE deleted_at IS NOT NULL)",
-                [],
-            )?;
-            // Orphan-file cleanup scans both blob directories; only pay it
-            // for large removals. Callers that need immediate cleanup
-            // (CLI `prune`) can call `cleanup_orphan_blobs` explicitly.
-            if total_removed >= 256 {
-                self.cleanup_orphan_blobs()?;
-            }
+        tx.commit()?;
+        if total_removed >= 256 {
+            self.cleanup_orphan_blobs()?;
         }
 
         Ok(total_removed)
@@ -799,7 +889,10 @@ impl ClipStore {
     pub fn cleanup_orphan_blobs(&self) -> Result<(), StorageError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT blob_path FROM clips WHERE deleted_at IS NULL AND blob_path IS NOT NULL")?;
+            .prepare(
+                "SELECT blob_path FROM clips WHERE deleted_at IS NULL AND blob_path IS NOT NULL
+                 UNION ALL SELECT 'blobs/' || blob_hash || '.png' FROM pending_events WHERE blob_hash IS NOT NULL",
+            )?;
         let live: std::collections::HashSet<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
@@ -901,28 +994,16 @@ impl ClipStore {
     }
 
     pub fn stats(&self) -> Result<(usize, usize), StorageError> {
-        let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM clips WHERE deleted_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let pending: i64 = self
+        Ok(self
             .conn
-            .query_row("SELECT COUNT(*) FROM pending_events", [], |r| r.get(0))?;
-        Ok((total as usize, pending as usize))
-    }
-
-    fn enqueue_event(&self, evt: &SyncEvent, blob_hash: Option<&str>) -> Result<(), StorageError> {
-        let json = serde_json::to_string(evt)?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO pending_events (event_id, created_at, payload_json, blob_hash) VALUES (?1, ?2, ?3, ?4)",
-            params![evt.event_id, evt.created_at, json, blob_hash],
-        )?;
-        Ok(())
+            .prepare_cached("SELECT total, (SELECT COUNT(*) FROM pending_events) FROM clip_counts")?
+            .query_row([], |r| {
+                Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize))
+            })?)
     }
 
     fn enqueue_op(
-        &self,
+        conn: &Connection,
         device_id: &str,
         device_name: &str,
         created_at: i64,
@@ -936,7 +1017,11 @@ impl ClipStore {
             created_at,
             op,
         };
-        self.enqueue_event(&evt, blob_hash)
+        let json = serde_json::to_string(&evt)?;
+        conn.prepare_cached(
+            "INSERT INTO pending_events (event_id, created_at, payload_json, blob_hash) VALUES (?1, ?2, ?3, ?4)",
+        )?.execute(params![evt.event_id, evt.created_at, json, blob_hash])?;
+        Ok(())
     }
 
     fn store_image_blob(
@@ -973,137 +1058,72 @@ impl ClipStore {
         Ok((w, h, blob_rel, thumb_rel))
     }
 
-    fn write_fts(
-        &self,
-        clip_id: &str,
-        title: &str,
-        text_content: Option<&str>,
-        source_app: Option<&str>,
-        replace: bool,
-    ) -> Result<(), StorageError> {
-        if replace {
-            self.conn
-                .execute("DELETE FROM clips_fts WHERE clip_id = ?1", params![clip_id])?;
-        }
-        self.conn.execute(
-            "INSERT INTO clips_fts (clip_id, title, text_content, source_app) VALUES (?1, ?2, ?3, ?4)",
-            params![clip_id, title, text_content.unwrap_or(""), source_app.unwrap_or("")],
-        )?;
-        Ok(())
-    }
-
-    fn upsert_record(&mut self, p: UpsertParams<'_>) -> Result<ClipItem, StorageError> {
-        let existing: Option<(String, i64, i64, i64, i64, Option<i64>)> = self
-            .conn
-            .query_row(
-                "SELECT id, copy_count, pinned, first_copied_at, last_copied_at, deleted_at FROM clips WHERE content_hash = ?1",
-                params![p.content_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()?;
-
-        let id = if let Some((existing_id, prev_count, prev_pin, prev_first, prev_last, _)) = existing
-        {
-            let new_count = if p.is_remote {
-                prev_count.max(p.copy_count_delta as i64)
-            } else {
-                prev_count + p.copy_count_delta as i64
-            };
-            let new_pin = if p.is_remote {
-                prev_pin != 0 || p.pinned
-            } else {
-                prev_pin != 0 || p.pinned
-            };
-            let new_first = prev_first.min(p.first_copied_at);
-            let new_last = prev_last.max(p.last_copied_at);
-
-            self.conn.execute(
-                r#"
-                UPDATE clips SET
-                    kind = ?2,
-                    title = ?3,
-                    preview_text = ?4,
-                    text_content = COALESCE(?5, text_content),
-                    color_css = ?6,
-                    source_app = COALESCE(?7, source_app),
-                    source_device = ?8,
-                    copy_count = ?9,
-                    pinned = ?10,
-                    first_copied_at = ?11,
-                    last_copied_at = ?12,
-                    updated_at = ?13,
-                    last_used_at = NULL,
-                    deleted_at = NULL,
-                    blob_path = COALESCE(?14, blob_path),
-                    thumb_path = COALESCE(?15, thumb_path)
-                WHERE id = ?1
-                "#,
-                params![
-                    existing_id,
-                    p.kind.as_str(),
-                    p.title,
-                    p.preview_text,
-                    p.text_content,
-                    p.color_css,
-                    p.source_app,
-                    p.source_device,
-                    new_count,
-                    new_pin as i64,
-                    new_first,
-                    new_last,
-                    p.updated_at,
-                    p.blob_path,
-                    p.thumb_path,
-                ],
-            )?;
-            self.write_fts(&existing_id, p.title, p.text_content, p.source_app, true)?;
-            existing_id
-        } else {
-            let new_id = Ulid::new().to_string();
-            self.conn.execute(
-                r#"
-                INSERT INTO clips (
-                    id, content_hash, kind, title, preview_text, text_content, color_css,
-                    source_app, source_device, char_count, word_count, image_width, image_height,
-                    byte_size, copy_count, pinned, first_copied_at, last_copied_at, updated_at,
-                    deleted_at, blob_path, thumb_path
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                    ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17, ?18, ?19,
-                    NULL, ?20, ?21
-                )
-                "#,
-                params![
-                    new_id,
-                    p.content_hash,
-                    p.kind.as_str(),
-                    p.title,
-                    p.preview_text,
-                    p.text_content,
-                    p.color_css,
-                    p.source_app,
-                    p.source_device,
-                    p.char_count.map(|v| v as i64),
-                    p.word_count.map(|v| v as i64),
-                    p.image_width.map(|v| v as i64),
-                    p.image_height.map(|v| v as i64),
-                    p.byte_size as i64,
-                    p.copy_count_delta as i64,
-                    p.pinned as i64,
-                    p.first_copied_at,
-                    p.last_copied_at,
-                    p.updated_at,
-                    p.blob_path,
-                    p.thumb_path,
-                ],
-            )?;
-            self.write_fts(&new_id, p.title, p.text_content, p.source_app, false)?;
-            new_id
+    fn upsert_record(conn: &Connection, p: UpsertParams<'_>) -> Result<ClipItem, StorageError> {
+        let integer = |value| {
+            i64::try_from(value).map_err(|_| {
+                StorageError::InvalidInput("clip counter exceeds SQLite integer range".into())
+            })
         };
-
-        let (item, _) = self.get_by_id(&id)?.expect("upserted item must exist");
-        Ok(item)
+        let mut stmt = conn.prepare_cached(
+            r#"
+            INSERT INTO clips (
+                id, content_hash, kind, title, preview_text, text_content, color_css,
+                source_app, source_device, char_count, word_count, image_width, image_height,
+                byte_size, copy_count, pinned, first_copied_at, last_copied_at, updated_at,
+                blob_path, thumb_path
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21
+            )
+            ON CONFLICT(content_hash) DO UPDATE SET
+                kind = excluded.kind, title = excluded.title, preview_text = excluded.preview_text,
+                text_content = COALESCE(excluded.text_content, clips.text_content),
+                color_css = excluded.color_css,
+                source_app = COALESCE(excluded.source_app, clips.source_app),
+                source_device = excluded.source_device,
+                copy_count = CASE WHEN ?22 THEN MAX(clips.copy_count, excluded.copy_count)
+                                  ELSE clips.copy_count + excluded.copy_count END,
+                pinned = MAX(clips.pinned, excluded.pinned),
+                first_copied_at = MIN(clips.first_copied_at, excluded.first_copied_at),
+                last_copied_at = MAX(clips.last_copied_at, excluded.last_copied_at),
+                updated_at = excluded.updated_at, last_used_at = NULL, deleted_at = NULL,
+                blob_path = COALESCE(excluded.blob_path, clips.blob_path),
+                thumb_path = COALESCE(excluded.thumb_path, clips.thumb_path)
+            RETURNING id, content_hash, kind, title, preview_text, color_css,
+                      source_app, source_device, char_count, word_count, image_width,
+                      image_height, byte_size, copy_count, pinned, first_copied_at,
+                      last_copied_at, updated_at, last_used_at, deleted_at, thumb_path, blob_path
+            "#,
+        )?;
+        Ok(stmt.query_row(
+            params![
+                Ulid::new().to_string(),
+                p.content_hash,
+                p.kind.as_str(),
+                p.title,
+                p.preview_text,
+                p.text_content,
+                p.color_css,
+                p.source_app,
+                p.source_device,
+                p.char_count.map(integer).transpose()?,
+                p.word_count.map(integer).transpose()?,
+                p.image_width,
+                p.image_height,
+                integer(p.byte_size)?,
+                integer(p.copy_count_delta)?,
+                p.pinned,
+                p.first_copied_at,
+                p.last_copied_at,
+                p.updated_at,
+                p.blob_path,
+                p.thumb_path,
+                p.is_remote,
+            ],
+            row_to_clip_item,
+        )?)
     }
 }
 
@@ -1265,7 +1285,12 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, item1.id);
 
-        assert!(store.toggle_pin(&item1.id, "dev1", "mac", true).unwrap().unwrap());
+        assert!(
+            store
+                .toggle_pin(&item1.id, "dev1", "mac", true)
+                .unwrap()
+                .unwrap()
+        );
         let cleared = store.clear_unpinned("dev1", "mac", true).unwrap();
         assert_eq!(cleared, 0);
 
@@ -1437,12 +1462,9 @@ mod tests {
         let now = 100 * day_ms;
 
         // 3 unpinned items: ages 40d, 10d, 1d; plus 1 pinned at 60d
-        for (idx, age_days, pinned) in [
-            (1, 40, false),
-            (2, 10, false),
-            (3, 1, false),
-            (4, 60, true),
-        ] {
+        for (idx, age_days, pinned) in
+            [(1, 40, false), (2, 10, false), (3, 1, false), (4, 60, true)]
+        {
             store
                 .capture_local(
                     NewClipInput {
@@ -1570,9 +1592,7 @@ mod tests {
         }
         // Excess (100) below the 128 batch: batched prune is a no-op.
         assert_eq!(
-            store
-                .prune_batched(RetentionMode::Count, 100, 0)
-                .unwrap(),
+            store.prune_batched(RetentionMode::Count, 100, 0).unwrap(),
             0
         );
         // Excess (140) past the batch: exact prune down to the limit.
@@ -1580,9 +1600,7 @@ mod tests {
             capture(&mut store, i);
         }
         assert_eq!(
-            store
-                .prune_batched(RetentionMode::Count, 100, 0)
-                .unwrap(),
+            store.prune_batched(RetentionMode::Count, 100, 0).unwrap(),
             140
         );
         let remaining = store
@@ -1609,15 +1627,207 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_history_and_repairs_missing_search_rows_once() {
+        let dir = temp_dir("migrate");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let item = store
+            .capture_local(
+                text_input_for_test("Migration sample".into(), 100),
+                "dev",
+                "mac",
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        // Simulate a database from before usage tracking, with a missing FTS entry.
+        store.conn.execute_batch(
+            "DROP TRIGGER clips_search_insert;
+             DROP TRIGGER clips_search_update;
+             DROP INDEX idx_clips_effective;
+             DROP INDEX idx_clips_kind_effective;
+             DROP INDEX idx_clips_search_id;
+             DROP TRIGGER clips_count_insert;
+             DROP TRIGGER clips_count_update;
+             DROP TRIGGER clips_delete;
+             ALTER TABLE clips DROP COLUMN search_id;
+             ALTER TABLE clips DROP COLUMN last_used_at;
+             DROP TABLE clip_counts;
+             DROP TABLE clip_search;
+             CREATE VIRTUAL TABLE clips_fts USING fts5(clip_id UNINDEXED, title, text_content, source_app);"
+        ).unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let store = ClipStore::open(&dir).unwrap();
+            assert_eq!(store.stats().unwrap(), (1, 1));
+            let found = store
+                .query_items(&ClipQuery {
+                    search: Some("mig".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].id, item.id);
+            assert_eq!(
+                store.get_by_id(&item.id).unwrap().unwrap().1.as_deref(),
+                Some("Migration sample")
+            );
+            store.conn.execute_batch("VACUUM").unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_follows_source_changes_deletes_and_recapture() {
+        let dir = temp_dir("search-updates");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let capture = |s: &mut ClipStore, ts, source: Option<&str>| {
+            let mut input = text_input_for_test("the same text".into(), ts);
+            input.source_app = source.map(str::to_owned);
+            s.capture_local(input, "dev", "mac", false)
+                .unwrap()
+                .unwrap()
+        };
+        let hits = |term: &str| ClipQuery {
+            search: Some(term.into()),
+            ..Default::default()
+        };
+        let first = capture(&mut store, 100, Some("Editor"));
+        let changes = store.conn.total_changes();
+        capture(&mut store, 200, None);
+        // Updating the copy count alone must not rewrite the search document.
+        assert_eq!(store.conn.total_changes() - changes, 1);
+        assert_eq!(store.query_items(&hits("edit")).unwrap().len(), 1);
+        capture(&mut store, 300, Some("Browser"));
+        assert!(store.query_items(&hits("edit")).unwrap().is_empty());
+        assert_eq!(store.query_items(&hits("brow")).unwrap().len(), 1);
+        let delete = SyncEvent {
+            event_id: "d".into(),
+            device_id: "other".into(),
+            device_name: "win".into(),
+            created_at: 400,
+            op: SyncOp::Delete {
+                content_hash: first.content_hash.clone(),
+                deleted_at: 400,
+            },
+        };
+        store.apply_remote_event(&delete, None).unwrap();
+        assert!(store.id_by_hash(&first.content_hash).unwrap().is_none());
+        let docs: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM clip_search", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs, 0);
+        let again = capture(&mut store, 500, None);
+        assert_eq!(again.id, first.id);
+        assert_eq!(store.query_items(&hits("brow")).unwrap().len(), 1);
+        assert_eq!(
+            store.id_by_hash(&first.content_hash).unwrap(),
+            Some(first.id)
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn counts_track_pin_delete_and_restore_across_connections() {
+        let dir = temp_dir("counts");
+        let mut writer = ClipStore::open(&dir).unwrap();
+        let reader = ClipStore::open(&dir).unwrap();
+        let check = |total: usize, unpinned: i64| {
+            assert_eq!(reader.stats().unwrap(), (total, 0));
+            let available: i64 = reader
+                .conn
+                .query_row("SELECT unpinned FROM clip_counts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(available, unpinned);
+        };
+        let input = text_input_for_test("example".into(), 100);
+        let item = writer
+            .capture_local(input.clone(), "dev", "mac", false)
+            .unwrap()
+            .unwrap();
+        check(1, 1);
+        writer.toggle_pin(&item.id, "dev", "mac", false).unwrap();
+        check(1, 0);
+        writer.delete_item(&item.id, "dev", "mac", false).unwrap();
+        check(0, 0);
+        writer.capture_local(input, "dev", "mac", false).unwrap();
+        check(1, 0);
+        writer.toggle_pin(&item.id, "dev", "mac", false).unwrap();
+        check(1, 1);
+        writer.clear_unpinned("dev", "mac", false).unwrap();
+        check(0, 0);
+        drop(writer);
+        drop(reader);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_outbox_writes_roll_back_history_and_search() {
+        let dir = temp_dir("outbox-rollback");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let input = text_input_for_test("atomic updates".into(), 100);
+        let id = store
+            .capture_local(input.clone(), "dev", "mac", false)
+            .unwrap()
+            .unwrap()
+            .id;
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_outbox BEFORE INSERT ON pending_events
+             BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END;",
+            )
+            .unwrap();
+        assert!(store.capture_local(input, "dev", "mac", true).is_err());
+        assert!(store.toggle_pin(&id, "dev", "mac", true).is_err());
+        assert!(store.delete_item(&id, "dev", "mac", true).is_err());
+        assert!(store.clear_unpinned("dev", "mac", true).is_err());
+        let hits = store
+            .query_items(&ClipQuery {
+                search: Some("atomic".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].copy_count, 1);
+        assert!(!hits[0].pinned);
+        assert_eq!(store.stats().unwrap(), (1, 0));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_images_until_upload_is_acknowledged() {
+        let dir = temp_dir("outbox-blobs");
+        let mut store = ClipStore::open(&dir).unwrap();
+        let mut input = text_input_for_test(String::new(), 100);
+        input.kind = ClipKind::Image;
+        input.text = None;
+        input.png_bytes = Some(sample_png(4, 4));
+        let item = store
+            .capture_local(input, "dev", "mac", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.clear_unpinned("dev", "mac", true).unwrap(), 1);
+        store.cleanup_orphan_blobs().unwrap();
+        assert!(store.has_blob(&item.content_hash));
+        let pending = store.pending_events().unwrap();
+        assert_eq!(pending.len(), 2);
+        store.mark_event_sent(&pending[0].0).unwrap();
+        store.cleanup_orphan_blobs().unwrap();
+        assert!(!store.has_blob(&item.content_hash));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn seen_remote_keys_batches_lookups() {
         let dir = temp_dir("seen-batch");
         let store = ClipStore::open(&dir).unwrap();
-        store
-            .mark_remote_event_seen("events/dev2/a.enc")
-            .unwrap();
-        store
-            .mark_remote_event_seen("events/dev2/b.enc")
-            .unwrap();
+        store.mark_remote_event_seen("events/dev2/a.enc").unwrap();
+        store.mark_remote_event_seen("events/dev2/b.enc").unwrap();
         let seen = store
             .seen_remote_keys(&[
                 "events/dev2/a.enc".to_string(),

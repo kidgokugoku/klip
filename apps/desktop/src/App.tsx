@@ -13,10 +13,13 @@ import {
   Show,
   createEffect,
   createMemo,
+  createSelector,
   createSignal,
+  on,
   onCleanup,
   onMount,
 } from "solid-js";
+import { createHistory, hasFullPreview } from "./history";
 import type {
   AppSettings,
   ClipDetail,
@@ -31,16 +34,20 @@ import type {
 
 const isMac = navigator.platform.toLowerCase().includes("mac");
 const MOD_KEY = isMac ? "⌘" : "Ctrl";
-const PAGE_SIZE = 48;
 
 export function App() {
   const [search, setSearch] = createSignal("");
   const [filter, setFilter] = createSignal<FilterValue>("all");
-  const [items, setItems] = createSignal<ClipItem[]>([]);
-  const [hasMore, setHasMore] = createSignal(false);
-  const [loadingMore, setLoadingMore] = createSignal(false);
-  const [selectedIdx, setSelectedIdx] = createSignal(0);
+  const history = createHistory(
+    (query) => invoke<ClipItem[]>("query_items", { query }),
+    flash,
+  );
+  const { items, hasMore, selectedIdx, setSelectedIdx, refreshItems, loadMore } =
+    history;
+  const isSelected = createSelector(selectedIdx);
+  onCleanup(history.cancel);
   const [detail, setDetail] = createSignal<ClipDetail | null>(null);
+  const [previewFailed, setPreviewFailed] = createSignal(false);
   const [fullImageUrl, setFullImageUrl] = createSignal<string | null>(null);
   const [imageExpanded, setImageExpanded] = createSignal(false);
   const [isComposing, setIsComposing] = createSignal(false);
@@ -83,14 +90,21 @@ export function App() {
   const [syncFeedback, setSyncFeedback] = createSignal<string | null>(null);
 
   let searchInputRef: HTMLInputElement | undefined;
-  let rowRefs: HTMLDivElement[] = [];
-  let itemsRequestSeq = 0;
+  let listPaneRef: HTMLDivElement | undefined;
+  let flashTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(flashTimer));
 
   const selectedItem = createMemo(() => items()[selectedIdx()] ?? null);
+  const selectedId = createMemo(() => selectedItem()?.id);
 
   function flash(msg: string) {
+    clearTimeout(flashTimer);
     setStatusFlash(msg);
-    setTimeout(() => setStatusFlash(null), 3000);
+    flashTimer = setTimeout(() => setStatusFlash(null), 3000);
+  }
+
+  function reportError(error: unknown) {
+    flash(String(error));
   }
 
   function openSettings() {
@@ -98,56 +112,8 @@ export function App() {
     setSyncFeedback(null);
     setSettingsTab("general");
     setSettingsOpen(true);
-    void refreshSettings();
-    void refreshSyncStatus();
-  }
-
-  function currentQueryParams(offset: number, limit: number) {
-    const f = filter();
-    const kind: ClipKind | null =
-      f === "all" || f === "pinned" ? null : (f as ClipKind);
-    return {
-      search: search().trim() || null,
-      kind,
-      pinnedOnly: f === "pinned",
-      limit,
-      offset,
-    };
-  }
-
-  async function refreshItems(keepSelection = false) {
-    const seq = ++itemsRequestSeq;
-    const loadedCount = keepSelection
-      ? Math.max(PAGE_SIZE, items().length)
-      : PAGE_SIZE;
-    const list = await invoke<ClipItem[]>("query_items", {
-      query: currentQueryParams(0, loadedCount),
-    });
-    if (seq !== itemsRequestSeq) return;
-    setItems(list);
-    setHasMore(list.length >= loadedCount);
-    if (!keepSelection) {
-      setSelectedIdx(0);
-    } else if (selectedIdx() >= list.length) {
-      setSelectedIdx(Math.max(0, list.length - 1));
-    }
-  }
-
-  async function loadMore() {
-    if (!hasMore() || loadingMore()) return;
-    setLoadingMore(true);
-    try {
-      const offset = items().length;
-      const next = await invoke<ClipItem[]>("query_items", {
-        query: currentQueryParams(offset, PAGE_SIZE),
-      });
-      if (next.length > 0) {
-        setItems((prev) => [...prev, ...next]);
-      }
-      setHasMore(next.length >= PAGE_SIZE);
-    } finally {
-      setLoadingMore(false);
-    }
+    void refreshSettings().catch(reportError);
+    void refreshSyncStatus(true).catch(reportError);
   }
 
   function handleListScroll(e: Event) {
@@ -170,8 +136,12 @@ export function App() {
         const url = await invoke<string | null>("get_item_image", {
           id: item.id,
         });
-        if (selectedItem()?.id === item.id && url) setFullImageUrl(url);
+        if (selectedId() !== item.id) return;
+        if (!url) throw new Error("Image unavailable");
+        setFullImageUrl(url);
       } catch (e) {
+        if (selectedId() !== item.id) return;
+        setImageExpanded(false);
         flash(String(e));
       }
     }
@@ -190,9 +160,10 @@ export function App() {
     setIgnoredAppsText(s.ignoredApps.join(", "));
   }
 
-  async function refreshSyncStatus() {
+  async function refreshSyncStatus(fillForm = false) {
     const info = await invoke<SyncStatusInfo>("get_sync_status");
     setSyncStatus(info);
+    if (!fillForm) return;
     if (info.endpoint) setEndpoint(info.endpoint);
     if (info.bucket) setBucket(info.bucket);
     if (info.region) setRegion(info.region);
@@ -202,36 +173,49 @@ export function App() {
     setPushLatest(info.pushLatestToClipboard);
   }
 
-  createEffect(() => {
-    void search();
-    void filter();
-    const t = setTimeout(() => void refreshItems(false), 40);
-    onCleanup(() => clearTimeout(t));
-  });
+  const trimmedSearch = createMemo(() => search().trim());
+  createEffect(
+    on([trimmedSearch, filter, isComposing], ([term, kind, composing]) => {
+      void history.setQuery(term, kind, composing);
+    }),
+  );
 
-  createEffect(() => {
-    const item = selectedItem();
-    setImageExpanded(false);
-    setFullImageUrl(null);
-    if (!item) {
+  createEffect(
+    on(selectedId, (id) => {
+      setImageExpanded(false);
+      setFullImageUrl(null);
       setDetail(null);
-      return;
-    }
-    const targetId = item.id;
-    void invoke<ClipDetail | null>("get_item_detail", { id: targetId }).then(
-      (res) => {
-        if (selectedItem()?.id === targetId) {
+      setPreviewFailed(false);
+      const item = selectedItem();
+      if (!item || hasFullPreview(item)) return;
+      let current = true;
+      onCleanup(() => {
+        current = false;
+      });
+      void invoke<ClipDetail | null>("get_item_detail", { id }).then(
+        (res) => {
+          if (!current) return;
           setDetail(res);
-        }
-      },
-    );
-  });
+          setPreviewFailed(!res || (item.kind === "image" && !res.thumbDataUrl));
+        },
+        (err) => {
+          if (!current) return;
+          setPreviewFailed(true);
+          reportError(err);
+        },
+      );
+    }),
+  );
+
+  // Appending a page while scrolling must not jump back to the selected row.
+  createEffect(
+    on([selectedIdx, selectedId], ([idx]) => {
+      listPaneRef?.children[idx]?.scrollIntoView({ block: "nearest" });
+    }),
+  );
 
   createEffect(() => {
-    const idx = selectedIdx();
-    const el = rowRefs[idx];
-    el?.scrollIntoView({ block: "nearest" });
-    if (hasMore() && idx >= items().length - 15) {
+    if (hasMore() && selectedIdx() >= items().length - 15) {
       void loadMore();
     }
   });
@@ -256,19 +240,11 @@ export function App() {
     }
   }
 
-  async function handleTogglePin() {
+  async function handleItemAction(command: "toggle_pin" | "delete_item") {
     const item = selectedItem();
     if (!item) return;
     setActionsOpen(false);
-    await invoke("toggle_pin", { id: item.id });
-    await refreshItems(true);
-  }
-
-  async function handleDelete() {
-    const item = selectedItem();
-    if (!item) return;
-    setActionsOpen(false);
-    await invoke("delete_item", { id: item.id });
+    await invoke(command, { id: item.id });
     await refreshItems(true);
     await refreshSyncStatus();
   }
@@ -287,8 +263,8 @@ export function App() {
     setBusy(true);
     try {
       const rep = await invoke<SyncReport>("sync_now");
-      await refreshItems(true);
-      await refreshSyncStatus();
+      // Downloaded events, including pin/delete, already emit klip://updated.
+      if (!rep.downloadedEvents) await refreshSyncStatus();
       setSyncFeedback(`Synced ↑${rep.uploadedEvents} ↓${rep.downloadedEvents}`);
     } catch (e) {
       setSyncFeedback(String(e));
@@ -343,8 +319,7 @@ export function App() {
         },
       });
       setSettingsOpen(false);
-      await refreshItems(true);
-      await refreshSyncStatus();
+      // update_settings and setup_sync both emit klip://updated.
       flash("Settings saved");
     } catch (err) {
       flash(String(err));
@@ -374,8 +349,6 @@ export function App() {
       });
       setSecretAccessKey("");
       setPassphrase("");
-      await refreshItems(true);
-      await refreshSyncStatus();
       setSyncFeedback(`R2 connected (↑${rep.uploadedEvents} ↓${rep.downloadedEvents})`);
     } catch (err) {
       setSyncFeedback(String(err));
@@ -446,30 +419,28 @@ export function App() {
 
     if (mod && e.shiftKey && e.key.toLowerCase() === "p") {
       e.preventDefault();
-      void handleTogglePin();
+      void handleItemAction("toggle_pin").catch(reportError);
       return;
     }
 
     if (mod && (e.key === "Backspace" || e.key === "Delete")) {
       e.preventDefault();
-      void handleDelete();
+      void handleItemAction("delete_item").catch(reportError);
       return;
     }
   }
 
   onMount(() => {
-    void refreshItems(false);
-    void refreshSettings();
-    void refreshSyncStatus();
+    void refreshSettings().catch(reportError);
+    void refreshSyncStatus().catch(reportError);
     void invoke<UpdateStatus>("get_update_status").then(setUpdateStatus);
 
     const unlistenShown = listen("klip://shown", () => {
       setActionsOpen(false);
       setSettingsOpen(false);
-      setSelectedIdx(0);
       void refreshItems(false);
-      void refreshSettings();
-      void refreshSyncStatus();
+      void refreshSettings().catch(reportError);
+      void refreshSyncStatus().catch(reportError);
       requestAnimationFrame(() => {
         searchInputRef?.focus();
         searchInputRef?.select();
@@ -478,7 +449,7 @@ export function App() {
 
     const unlistenUpdated = listen("klip://updated", () => {
       void refreshItems(true);
-      void refreshSyncStatus();
+      void refreshSyncStatus().catch(reportError);
     });
 
     const unlistenFlash = listen<string>("klip://flash", (e) => {
@@ -600,19 +571,27 @@ export function App() {
       </div>
 
       <div class="main">
-        <div class="list-pane" onScroll={handleListScroll}>
+        <div ref={listPaneRef} class="list-pane" onScroll={handleListScroll}>
           <Show
             when={items().length > 0}
-            fallback={<div class="empty">No clipboard items</div>}
+            fallback={
+              <div class="empty">
+                <Show
+                  when={history.status() === "failed"}
+                  fallback={history.status() === "loading" ? "Loading..." : "No clipboard items"}
+                >
+                  <button class="btn" type="button" onClick={() => void refreshItems()}>
+                    Retry loading history
+                  </button>
+                </Show>
+              </div>
+            }
           >
             <For each={items()}>
               {(item, idx) => (
                 <div
-                  ref={(el) => {
-                    rowRefs[idx()] = el;
-                  }}
                   class="row"
-                  classList={{ selected: selectedIdx() === idx() }}
+                  classList={{ selected: isSelected(idx()) }}
                   onClick={() => setSelectedIdx(idx())}
                   onDblClick={() => void handlePaste(pasteOnEnter())}
                 >
@@ -668,7 +647,11 @@ export function App() {
                             ? fullImageUrl()
                             : detail()?.thumbDataUrl
                         }
-                        fallback={<div class="empty">Loading image...</div>}
+                        fallback={
+                          <div class="empty">
+                            {previewFailed() ? "Image unavailable" : "Loading image..."}
+                          </div>
+                        }
                       >
                         {(src) => (
                           <img
@@ -695,7 +678,7 @@ export function App() {
                         style={{ background: item().colorCss! }}
                       />
                       <div class="preview-color-code">
-                        {detail()?.textContent ?? item().colorCss}
+                        {detail()?.textContent ?? item().previewText ?? item().colorCss}
                       </div>
                     </div>
                   </Show>
@@ -703,10 +686,10 @@ export function App() {
                   <Show when={item().kind === "link"}>
                     <div class="preview-link-card">
                       <div class="preview-link-host">
-                        {extractHost(detail()?.textContent ?? item().title)}
+                        {extractHost(detail()?.textContent ?? item().previewText ?? item().title)}
                       </div>
                       <div class="preview-link-url">
-                        {detail()?.textContent ?? item().title}
+                        {detail()?.textContent ?? item().previewText ?? item().title}
                       </div>
                     </div>
                   </Show>
@@ -830,7 +813,7 @@ export function App() {
             <button
               class="menu-item"
               type="button"
-              onClick={() => void handleTogglePin()}
+              onClick={() => void handleItemAction("toggle_pin").catch(reportError)}
             >
               <span>{selectedItem()?.pinned ? "Unpin" : "Pin"}</span>
               <kbd>{MOD_KEY}⇧P</kbd>
@@ -838,7 +821,7 @@ export function App() {
             <button
               class="menu-item danger"
               type="button"
-              onClick={() => void handleDelete()}
+              onClick={() => void handleItemAction("delete_item").catch(reportError)}
             >
               <span>Delete Item</span>
               <kbd>{MOD_KEY}⌫</kbd>
@@ -877,7 +860,7 @@ export function App() {
             <button
               class="menu-item danger"
               type="button"
-              onClick={() => void handleClearUnpinned()}
+              onClick={() => void handleClearUnpinned().catch(reportError)}
             >
               <span>Clear Unpinned</span>
             </button>

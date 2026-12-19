@@ -3,11 +3,28 @@ use tauri::AppHandle;
 #[derive(Debug, Clone)]
 pub struct PreviousFocus {
     #[cfg(target_os = "macos")]
-    pub bundle_id: Option<String>,
+    app: tauri_nspanel::objc2::rc::Retained<objc2_app_kit::NSRunningApplication>,
     #[cfg(target_os = "windows")]
-    pub hwnd: isize,
+    hwnd: isize,
+    #[cfg(target_os = "windows")]
+    pid: u32,
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     pub _unused: (),
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn wait_for_focus(
+    timeout: std::time::Duration,
+    mut focused: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !focused() {
+        if std::time::Instant::now() >= deadline {
+            return Err("Paste target is not active".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -144,40 +161,24 @@ mod imp {
     pub fn capture_frontmost_app() -> Option<PreviousFocus> {
         let ws = NSWorkspace::sharedWorkspace();
         let app = ws.frontmostApplication()?;
-        let bundle_id = app.bundleIdentifier().map(|b| b.to_string());
-        if bundle_id.as_deref() == Some(SELF_BUNDLE_ID) {
-            return None;
-        }
-        Some(PreviousFocus { bundle_id })
+        (app != objc2_app_kit::NSRunningApplication::currentApplication())
+            .then_some(PreviousFocus { app })
     }
 
-    pub fn restore_focus_and_paste(prev: Option<PreviousFocus>) {
-        let target_id = match &prev {
-            Some(PreviousFocus {
-                bundle_id: Some(id),
-            }) => Some(id.clone()),
-            _ => None,
-        };
-        if let Some(target_id) = &target_id {
-            let ws = NSWorkspace::sharedWorkspace();
-            let running = ws.runningApplications();
-            for app in running.iter() {
-                if app
-                    .bundleIdentifier()
-                    .is_some_and(|id| id.to_string() == *target_id)
-                {
-                    let _ =
-                        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-                    break;
-                }
-            }
-            wait_frontmost(|front| front.as_deref() == Some(target_id.as_str()));
-        } else {
-            // No focus switch to perform (panel hidden, or no previous app
-            // recorded): paste as soon as Klip is no longer frontmost, which
-            // is normally already true, so this returns without any delay.
-            wait_frontmost(|front| front.as_deref() != Some(SELF_BUNDLE_ID));
+    pub fn restore_focus_and_paste(prev: PreviousFocus) -> Result<(), String> {
+        // Retain the original app instance: two processes can share a bundle ID.
+        let ws = NSWorkspace::sharedWorkspace();
+        if prev.app.isTerminated() {
+            return Err("Paste target has exited".into());
         }
+        let _ = prev
+            .app
+            .activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        let focused = || {
+            ws.frontmostApplication()
+                .is_some_and(|front| front == prev.app)
+        };
+        super::wait_for_focus(Duration::from_millis(300), focused)?;
         // The sequential-paste hotkey (Cmd+Shift+V) is typically still
         // physically held when we get here. A synthetic Cmd+V posted at
         // that moment inherits the live Shift state and target apps see
@@ -185,44 +186,25 @@ mod imp {
         // (virtual keycode 9) to be released; returns instantly when it
         // already is (e.g. the panel Enter path), capped at 400ms.
         let release_deadline = std::time::Instant::now() + Duration::from_millis(400);
-        while unsafe {
-            CGEventSourceKeyState(CGEventSourceStateID::CombinedSessionState, 9)
-        } && std::time::Instant::now() < release_deadline
+        while unsafe { CGEventSourceKeyState(CGEventSourceStateID::CombinedSessionState, 9) }
+            && std::time::Instant::now() < release_deadline
         {
             thread::sleep(Duration::from_millis(5));
         }
-        if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            && let (Ok(down), Ok(up)) = (
-                CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true),
-                CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false),
-            )
-        {
-            down.set_flags(CGEventFlags::CGEventFlagCommand);
-            up.set_flags(CGEventFlags::CGEventFlagCommand);
-            down.post(CGEventTapLocation::HID);
-            thread::sleep(Duration::from_millis(10));
-            up.post(CGEventTapLocation::HID);
-        }
-    }
-
-    fn frontmost_bundle_id() -> Option<String> {
-        let ws = NSWorkspace::sharedWorkspace();
-        ws.frontmostApplication()?
-            .bundleIdentifier()
-            .map(|id| id.to_string())
-    }
-
-    /// Polls the frontmost app until `ready` accepts it (5ms interval, 300ms cap).
-    /// Replaces fixed sleeps: when the target app is already frontmost this
-    /// returns on the first check, so sequential pastes post with no added delay.
-    fn wait_frontmost(mut ready: impl FnMut(Option<String>) -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
-        while !ready(frontmost_bundle_id()) {
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .map_err(|_| "Could not create paste event source")?;
+        let down = CGEvent::new_keyboard_event(source.clone(), KeyCode::ANSI_V, true)
+            .map_err(|_| "Could not create paste key down event")?;
+        let up = CGEvent::new_keyboard_event(source, KeyCode::ANSI_V, false)
+            .map_err(|_| "Could not create paste key up event")?;
+        down.set_flags(CGEventFlags::CGEventFlagCommand);
+        up.set_flags(CGEventFlags::CGEventFlagCommand);
+        // Focus can change while waiting for the physical hotkey release.
+        super::wait_for_focus(Duration::ZERO, focused)?;
+        down.post(CGEventTapLocation::HID);
+        thread::sleep(Duration::from_millis(10));
+        up.post(CGEventTapLocation::HID);
+        Ok(())
     }
 }
 
@@ -231,7 +213,6 @@ mod imp {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::Path;
-    use std::thread;
     use std::time::Duration;
 
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
@@ -338,37 +319,40 @@ mod imp {
     pub fn capture_frontmost_app() -> Option<PreviousFocus> {
         unsafe {
             let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
+            let mut pid = 0u32;
+            if hwnd.0.is_null()
+                || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
+                || pid == std::process::id()
+            {
                 None
             } else {
                 Some(PreviousFocus {
                     hwnd: hwnd.0 as isize,
+                    pid,
                 })
             }
         }
     }
 
-    pub fn restore_focus_and_paste(prev: Option<PreviousFocus>) {
-        if let Some(PreviousFocus { hwnd }) = prev
-            && hwnd != 0
-        {
-            unsafe {
-                let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
+    pub fn restore_focus_and_paste(prev: PreviousFocus) -> Result<(), String> {
+        let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
+        unsafe {
+            let hwnd = HWND(prev.hwnd as *mut core::ffi::c_void);
+            let mut pid = 0u32;
+            if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid != prev.pid {
+                return Err("Paste target has exited".into());
             }
-            // Poll instead of a fixed sleep: returns as soon as the target is
-            // foreground (immediately when it already is), capped at 300ms.
-            let deadline = std::time::Instant::now() + Duration::from_millis(300);
-            while unsafe { GetForegroundWindow() }.0 as isize != hwnd
-                && std::time::Instant::now() < deadline
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
+            let _ = SetForegroundWindow(hwnd);
         }
-        if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-            let _ = enigo.key(Key::Control, Direction::Press);
-            let _ = enigo.key(Key::Other(0x56), Direction::Click);
-            let _ = enigo.key(Key::Control, Direction::Release);
-        }
+        super::wait_for_focus(Duration::from_millis(300), || {
+            capture_frontmost_app().is_some_and(|app| app.hwnd == prev.hwnd && app.pid == prev.pid)
+        })?;
+        enigo
+            .key(Key::Control, Direction::Press)
+            .map_err(|e| e.to_string())?;
+        let paste = enigo.key(Key::Other(0x56), Direction::Click);
+        let release = enigo.key(Key::Control, Direction::Release);
+        paste.and(release).map_err(|e| e.to_string())
     }
 }
 
@@ -424,7 +408,9 @@ mod imp {
         None
     }
 
-    pub fn restore_focus_and_paste(_prev: Option<PreviousFocus>) {}
+    pub fn restore_focus_and_paste(_prev: PreviousFocus) -> Result<(), String> {
+        Err("Auto-paste is unsupported on this platform".into())
+    }
 }
 
 pub fn setup_main_window(app: &AppHandle) -> tauri::Result<()> {
@@ -473,6 +459,20 @@ pub fn ensure_accessibility(prompt: bool) -> bool {
     imp::ensure_accessibility(prompt)
 }
 
-pub fn restore_focus_and_paste(prev: Option<PreviousFocus>) {
-    imp::restore_focus_and_paste(prev);
+pub fn restore_focus_and_paste(prev: PreviousFocus) -> Result<(), String> {
+    imp::restore_focus_and_paste(prev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_focus;
+    use std::time::Duration;
+
+    #[test]
+    fn focus_is_required_even_after_activation_succeeds() {
+        let mut states = [false, true, false].into_iter();
+        let mut focused = || states.next().unwrap();
+        assert!(wait_for_focus(Duration::from_secs(1), &mut focused).is_ok());
+        assert!(wait_for_focus(Duration::ZERO, focused).is_err());
+    }
 }

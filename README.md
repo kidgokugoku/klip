@@ -8,6 +8,13 @@ Raycast-style cross-platform clipboard manager (macOS + Windows) with local SQLi
 - `crates/klip-cli`: Terminal CLI (`klip list`, `klip search`, `klip copy`, `klip sync`, `klip update`).
 - `apps/desktop`: Tauri v2 + SolidJS Split-Pane floating panel (`NSPanel` on macOS for fullscreen overlay + non-activating focus; `GetForegroundWindow` + `SendInput` auto-paste on Windows; signed auto-updates via GitHub Releases).
 
+## History and sync
+
+- On first launch after upgrading, Klip rebuilds the search index and counts from local history in a single SQLite transaction. Large histories may take longer to open once. Upgrade the desktop app and CLI together. Both use the same database.
+- Changing a search or filter clears the previous selection. Background refreshes keep the selected clip when it still appears in the loaded results. Search waits for IME composition to finish.
+- Klip skips capture when it cannot read clipboard formats. Auto-paste checks the original target before sending the keystroke. If focus restoration fails, the item may already be on the clipboard.
+- With sync enabled, local edits and their outgoing events commit together. Klip retains pending images through cleanup and confirms all images in a batch are available remotely before sending its events. A failed image upload leaves the batch queued for retry.
+
 ## Default Shortcuts
 
 - **macOS global toggle**: `Control+Space`
@@ -49,4 +56,10 @@ just build-desktop
 
 # Cross-check Windows target from macOS
 just check-win
+
+# Exercise history queries and captures on synthetic 10k and 50k databases
+cargo test --release -p klip-core --test history_perf -- --ignored --nocapture
+
+# Run panel query and selection tests
+cd apps/desktop && bun test
 ```

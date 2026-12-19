@@ -28,10 +28,14 @@ struct WatcherHandler {
     ctx: ClipboardContext,
 }
 
+fn can_capture(formats: Option<&[String]>) -> bool {
+    // An empty list can mean the platform couldn't enumerate the clipboard.
+    formats.is_some_and(|f| !f.is_empty() && !has_sensitive_marker(f))
+}
+
 impl ClipboardHandler for WatcherHandler {
     fn on_clipboard_change(&mut self) {
-        let formats = self.ctx.available_formats().unwrap_or_default();
-        if has_sensitive_marker(&formats) {
+        if !can_capture(self.ctx.available_formats().as_deref().ok()) {
             return;
         }
 
@@ -76,11 +80,11 @@ impl ClipboardHandler for WatcherHandler {
             let Ok(png) = img.to_png() else {
                 return;
             };
-            let bytes = png.get_bytes().to_vec();
+            let bytes = png.get_bytes();
             if bytes.is_empty() || bytes.len() > cfg.max_image_bytes {
                 return;
             }
-            let hash = sha256_hex(&bytes);
+            let hash = sha256_hex(bytes);
             if is_suppressed(&self.state, &hash) {
                 return;
             }
@@ -88,7 +92,7 @@ impl ClipboardHandler for WatcherHandler {
                 NewClipInput {
                     kind: ClipKind::Image,
                     text: None,
-                    png_bytes: Some(bytes),
+                    png_bytes: Some(bytes.to_vec()),
                     source_app,
                     copied_at_ms: None,
                     pinned: false,
@@ -165,11 +169,7 @@ fn start_sync_loop(app: AppHandle, state: Arc<AppState>) {
                     .and_then(|c| c.sync.as_ref().map(|s| s.auto_sync_secs.max(5)))
                     .unwrap_or(DEFAULT_AUTO_SYNC_SECS)
             };
-            let enabled = state
-                .config
-                .lock()
-                .ok()
-                .is_some_and(|c| c.sync.is_some());
+            let enabled = state.config.lock().ok().is_some_and(|c| c.sync.is_some());
             if enabled {
                 let _ = commands::run_sync_cycle(&app, &state);
             }
@@ -185,13 +185,16 @@ fn setup_tray(
     visible: bool,
 ) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("show", "Open Klip").build(app)?;
-    let update_item = MenuItemBuilder::with_id("check-updates", "Check for Updates...").build(app)?;
+    let update_item =
+        MenuItemBuilder::with_id("check-updates", "Check for Updates...").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
     let menu = MenuBuilder::new(app)
         .items(&[&show_item, &update_item, &quit_item])
         .build()?;
 
-    let mut builder = TrayIconBuilder::with_id("klip-tray").menu(&menu).tooltip("Klip");
+    let mut builder = TrayIconBuilder::with_id("klip-tray")
+        .menu(&menu)
+        .tooltip("Klip");
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
@@ -217,7 +220,6 @@ fn setup_tray(
     let _ = tray.set_visible(visible);
     Ok(())
 }
-
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -370,4 +372,20 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running klip");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_capture;
+
+    #[test]
+    fn capture_requires_readable_non_sensitive_formats() {
+        assert!(!can_capture(None));
+        assert!(!can_capture(Some(&[])));
+        assert!(!can_capture(Some(&[
+            "public.utf8-plain-text".into(),
+            "org.nspasteboard.ConcealedType".into(),
+        ])));
+        assert!(can_capture(Some(&["public.utf8-plain-text".into()])));
+    }
 }

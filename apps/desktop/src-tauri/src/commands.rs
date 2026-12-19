@@ -37,35 +37,38 @@ pub struct AppState {
     pub sync_gate: Mutex<()>,
 }
 
-/// One serialized clipboard-write (+ optional paste) operation.
-pub struct PasteJob {
-    kind: ClipKind,
-    /// Resolved text for non-image kinds (falls back to the item title).
-    text: Option<String>,
-    image_bytes: Option<Vec<u8>>,
-    content_hash: String,
-    prev: Option<PreviousFocus>,
-    paste: bool,
+enum PasteContent {
+    Text(String),
+    Image(Vec<u8>),
 }
 
-fn paste_job_for(
-    item: &ClipItem,
-    text_content: Option<String>,
-    image_bytes: Option<Vec<u8>>,
-    prev: Option<PreviousFocus>,
-    paste: bool,
-) -> PasteJob {
-    let text = match item.kind {
-        ClipKind::Image => None,
-        _ => Some(text_content.unwrap_or_else(|| item.title.clone())),
-    };
-    PasteJob {
-        kind: item.kind,
-        text,
-        image_bytes,
-        content_hash: item.content_hash.clone(),
-        prev,
-        paste,
+/// A job with no target only writes the clipboard.
+pub struct PasteJob {
+    content: PasteContent,
+    content_hash: String,
+    target: Option<PreviousFocus>,
+}
+
+impl PasteJob {
+    fn new(
+        kind: ClipKind,
+        content_hash: String,
+        text: Option<String>,
+        image_bytes: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        let content = match kind {
+            ClipKind::Image => PasteContent::Image(
+                image_bytes
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or("image blob missing on disk")?,
+            ),
+            _ => PasteContent::Text(text.filter(|t| !t.is_empty()).ok_or("clip text missing")?),
+        };
+        Ok(Self {
+            content,
+            content_hash,
+            target: None,
+        })
     }
 }
 
@@ -77,8 +80,8 @@ fn enqueue_paste(state: &Arc<AppState>, job: PasteJob) -> Result<(), String> {
 }
 
 /// Runs the single paste worker thread for the app's lifetime. Jobs execute
-/// strictly one at a time, in enqueue order: suppress-hash, clipboard write,
-/// then (for paste jobs) focus restore + synthetic paste keystroke.
+/// strictly one at a time in enqueue order, keeping each clipboard write
+/// paired with its optional focus restore and paste keystroke.
 pub fn start_paste_worker(state: Arc<AppState>, rx: Receiver<PasteJob>) {
     std::thread::spawn(move || {
         for job in rx {
@@ -90,28 +93,25 @@ pub fn start_paste_worker(state: Arc<AppState>, rx: Receiver<PasteJob>) {
 }
 
 fn execute_paste_job(state: &Arc<AppState>, job: PasteJob) -> Result<(), String> {
+    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
+    // Avoid holding the watcher's lock during image decoding or OS calls.
     {
         let mut guard = state.suppress_hash.lock().map_err(|e| e.to_string())?;
-        *guard = Some(job.content_hash.clone());
+        *guard = Some(job.content_hash);
+    }
+    let written = match job.content {
+        PasteContent::Image(bytes) => {
+            RustImageData::from_bytes(&bytes).and_then(|img| ctx.set_image(img))
+        }
+        PasteContent::Text(text) => ctx.set_text(text),
+    };
+    if let Err(error) = written {
+        *state.suppress_hash.lock().map_err(|e| e.to_string())? = None;
+        return Err(error.to_string());
     }
 
-    let ctx = ClipboardContext::new().map_err(|e| e.to_string())?;
-    match job.kind {
-        ClipKind::Image => {
-            let bytes = job
-                .image_bytes
-                .ok_or_else(|| "image blob missing on disk".to_string())?;
-            let img = RustImageData::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            ctx.set_image(img).map_err(|e| e.to_string())?;
-        }
-        _ => {
-            let text = job.text.unwrap_or_default();
-            ctx.set_text(text).map_err(|e| e.to_string())?;
-        }
-    }
-
-    if job.paste {
-        platform::restore_focus_and_paste(job.prev);
+    if let Some(target) = job.target {
+        platform::restore_focus_and_paste(target)?;
     }
     Ok(())
 }
@@ -290,25 +290,52 @@ pub fn update_settings(
     Ok(updated)
 }
 
-#[tauri::command]
-pub fn query_items(state: State<'_, Arc<AppState>>, query: ClipQuery) -> Result<Vec<ClipItem>, String> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    store.query_items(&query).map_err(|e| e.to_string())
+// Keep SQLite searches, image reads and blocking HTTP off the window thread.
+async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_item_detail(state: State<'_, Arc<AppState>>, id: String) -> Result<Option<ClipDetail>, String> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    store.get_detail(&id).map_err(|e| e.to_string())
+pub async fn query_items(
+    state: State<'_, Arc<AppState>>,
+    query: ClipQuery,
+) -> Result<Vec<ClipItem>, String> {
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.query_items(&query).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_item_image(
+pub async fn get_item_detail(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Option<ClipDetail>, String> {
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.get_detail(&id).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_item_image(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<Option<String>, String> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    store.get_image_data_url(&id).map_err(|e| e.to_string())
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.get_image_data_url(&id).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -324,41 +351,23 @@ pub fn copy_item(
     id: String,
     paste_after: bool,
 ) -> Result<(), String> {
-    let (item, text_content, image_bytes) = {
+    let mut job = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         load_item_for_paste(&store, &id)?
     };
-
+    if paste_after {
+        job.target = Some(paste_target(state.inner(), true)?);
+    }
     {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.mark_used(&id).map_err(|e| e.to_string())?;
+        if !store.mark_used(&id).map_err(|e| e.to_string())? {
+            return Err(format!("item not found: {id}"));
+        }
     }
     reset_sequential_index(state.inner());
     let _ = app.emit("klip://updated", ());
-
-    if paste_after {
-        if !platform::ensure_accessibility(true) {
-            return Err(
-                "Grant Accessibility permission to Klip in System Settings → Privacy & Security → Accessibility"
-                    .into(),
-            );
-        }
-    }
-
-    let prev = state.previous_focus.lock().ok().and_then(|mut g| g.take());
     platform::hide_main_panel(&app);
-
-    // Clipboard write + optional paste run serialized on the paste worker, so
-    // this job cannot race a sequential-paste job's write/keystroke pairing.
-    let job = paste_job_for(
-        &item,
-        text_content,
-        image_bytes,
-        if paste_after { prev } else { None },
-        paste_after,
-    );
-    enqueue_paste(state.inner(), job)?;
-    Ok(())
+    enqueue_paste(state.inner(), job)
 }
 
 pub(crate) fn reset_sequential_index(state: &AppState) {
@@ -367,10 +376,26 @@ pub(crate) fn reset_sequential_index(state: &AppState) {
     }
 }
 
-fn load_item_for_paste(
-    store: &ClipStore,
-    id: &str,
-) -> Result<(ClipItem, Option<String>, Option<Vec<u8>>), String> {
+fn paste_target(state: &AppState, panel_visible: bool) -> Result<PreviousFocus, String> {
+    if !platform::ensure_accessibility(true) {
+        return Err(
+            "Grant Accessibility permission to Klip in System Settings → Privacy & Security → Accessibility"
+                .into(),
+        );
+    }
+    let target = if panel_visible {
+        state
+            .previous_focus
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+    } else {
+        platform::capture_frontmost_app()
+    };
+    target.ok_or_else(|| "No paste target available".into())
+}
+
+fn load_item_for_paste(store: &ClipStore, id: &str) -> Result<PasteJob, String> {
     let Some((item, text_content)) = store.get_by_id(id).map_err(|e| e.to_string())? else {
         return Err(format!("item not found: {id}"));
     };
@@ -379,7 +404,7 @@ fn load_item_for_paste(
     } else {
         None
     };
-    Ok((item, text_content, image_bytes))
+    PasteJob::new(item.kind, item.content_hash, text_content, image_bytes)
 }
 
 #[tauri::command]
@@ -403,9 +428,12 @@ fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), S
     let mut index_guard = state.sequential_index.lock().map_err(|e| e.to_string())?;
     let index = *index_guard;
 
-    let next = {
+    // Snapshot the intended recipient before waiting on storage or image I/O.
+    let was_visible = platform::is_panel_visible(app);
+    let target = paste_target(state, was_visible)?;
+    let mut job = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store
+        let Some(next) = store
             .query_items(&ClipQuery {
                 limit: Some(1),
                 offset: Some(index),
@@ -414,39 +442,18 @@ fn sequential_paste_impl(app: &AppHandle, state: &Arc<AppState>) -> Result<(), S
             .map_err(|e| e.to_string())?
             .into_iter()
             .next()
-    };
-    let Some(next) = next else {
-        *index_guard = 0;
-        return Err("End of clipboard history".into());
-    };
-
-    let (item, text_content, image_bytes) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        else {
+            *index_guard = 0;
+            return Err("End of clipboard history".into());
+        };
         load_item_for_paste(&store, &next.id)?
     };
 
-    if !platform::ensure_accessibility(true) {
-        return Err(
-            "Grant Accessibility permission to Klip in System Settings → Privacy & Security → Accessibility"
-                .into(),
-        );
-    }
-
-    let was_visible = platform::is_panel_visible(app);
-    let prev = if was_visible {
-        state.previous_focus.lock().ok().and_then(|mut g| g.take())
-    } else {
-        // Panel hidden: the target is whoever is frontmost right now. Capture
-        // it so the worker re-activates it before posting the paste keystroke,
-        // exactly like the panel path — posting without activation first can
-        // lose the keystroke entirely.
-        platform::capture_frontmost_app()
-    };
+    job.target = Some(target);
     if was_visible {
         platform::hide_main_panel(app);
     }
 
-    let job = paste_job_for(&item, text_content, image_bytes, prev, true);
     if let Err(e) = enqueue_paste(state, job) {
         *index_guard = 0;
         return Err(e);
@@ -543,9 +550,18 @@ pub fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatusInfo
 }
 
 #[tauri::command]
-pub fn setup_sync(
+pub async fn setup_sync(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    req: SetupSyncRequest,
+) -> Result<SyncReport, String> {
+    let state = state.inner().clone();
+    run_blocking(move || setup_sync_blocking(app, state, req)).await
+}
+
+fn setup_sync_blocking(
+    app: AppHandle,
+    state: Arc<AppState>,
     req: SetupSyncRequest,
 ) -> Result<SyncReport, String> {
     let (existing_sync, device_id) = {
@@ -581,13 +597,20 @@ pub fn setup_sync(
     if let Ok(mut err) = state.last_sync_error.lock() {
         *err = None;
     }
+    if report.downloaded_events > 0 {
+        reset_sequential_index(&state);
+    }
     let _ = app.emit("klip://updated", ());
     Ok(report)
 }
 
 #[tauri::command]
-pub fn sync_now(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<SyncReport, String> {
-    run_sync_cycle(&app, &state)
+pub async fn sync_now(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SyncReport, String> {
+    let state = state.inner().clone();
+    run_blocking(move || run_sync_cycle(&app, &state)).await
 }
 
 pub fn run_sync_cycle(app: &AppHandle, state: &Arc<AppState>) -> Result<SyncReport, String> {
@@ -615,7 +638,7 @@ pub fn run_sync_cycle(app: &AppHandle, state: &Arc<AppState>) -> Result<SyncRepo
             {
                 let _ = push_hash_to_clipboard(state, hash);
             }
-            if rep.applied_items > 0 {
+            if rep.downloaded_events > 0 {
                 reset_sequential_index(state);
                 let _ = app.emit("klip://updated", ());
             }
@@ -632,37 +655,29 @@ pub fn run_sync_cycle(app: &AppHandle, state: &Arc<AppState>) -> Result<SyncRepo
 }
 
 fn push_hash_to_clipboard(state: &Arc<AppState>, content_hash: &str) -> Result<(), String> {
-    let (kind, text, image_bytes) = {
+    let job = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let items = store
-            .query_items(&ClipQuery {
-                limit: Some(25),
-                ..Default::default()
-            })
-            .map_err(|e| e.to_string())?;
-        let Some(item) = items.into_iter().find(|i| i.content_hash == content_hash) else {
+        let Some(id) = store.id_by_hash(content_hash).map_err(|e| e.to_string())? else {
             return Ok(());
         };
-        let detail = store.get_detail(&item.id).map_err(|e| e.to_string())?;
-        let text = detail.as_ref().and_then(|d| d.text_content.clone());
-        let img = if item.kind == ClipKind::Image {
-            store.read_image_bytes(&item).map_err(|e| e.to_string())?
-        } else {
-            None
-        };
-        (item.kind, text, img)
+        load_item_for_paste(&store, &id)?
     };
+    enqueue_paste(state, job)
+}
 
-    // Route through the paste worker so this write stays ordered against any
-    // queued paste jobs (and their suppress-hash bookkeeping).
-    let job = PasteJob {
-        kind,
-        text,
-        image_bytes,
-        content_hash: content_hash.to_string(),
-        prev: None,
-        paste: false,
-    };
-    enqueue_paste(state, job)?;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_items_are_rejected_before_enqueue() {
+        for image in [None, Some(Vec::new())] {
+            let job = PasteJob::new(ClipKind::Image, "hash".into(), None, image);
+            assert!(job.is_err());
+        }
+        assert!(PasteJob::new(ClipKind::Text, "hash".into(), None, None).is_err());
+        let job = PasteJob::new(ClipKind::Text, "hash".into(), Some("hello".into()), None).unwrap();
+        assert!(job.target.is_none());
+        assert!(matches!(job.content, PasteContent::Text(text) if text == "hello"));
+    }
 }

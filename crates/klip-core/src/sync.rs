@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -46,20 +47,6 @@ pub struct S3SyncClient {
     key: [u8; 32],
 }
 
-enum PushJob {
-    Blob { key: String, png: Vec<u8> },
-    Event {
-        event_id: String,
-        key: String,
-        payload: Vec<u8>,
-    },
-}
-
-enum PushOutcome {
-    Blob(bool),
-    Event(String),
-}
-
 impl S3SyncClient {
     pub fn from_config(cfg: &SyncConfig, passphrase: Option<&str>) -> Result<Self, SyncError> {
         let key = match (passphrase, cfg.derived_key_b64.as_deref()) {
@@ -83,10 +70,8 @@ impl S3SyncClient {
             cfg.bucket.clone(),
             cfg.region.clone(),
         )?;
-        let credentials = Credentials::new(
-            cfg.access_key_id.clone(),
-            cfg.secret_access_key.clone(),
-        );
+        let credentials =
+            Credentials::new(cfg.access_key_id.clone(), cfg.secret_access_key.clone());
         let http = Client::builder().timeout(Duration::from_secs(30)).build()?;
         let prefix = cfg.prefix.trim_matches('/').to_string();
 
@@ -124,59 +109,24 @@ impl S3SyncClient {
         // that must not overlap cycles gate on their own mutex (the old
         // whole-cycle store lock provided that serialization implicitly).
 
-        // 1. Push pending blobs & events from local outbox. Blob payloads are
-        // read under the lock (content-addressed files, local disk), then all
-        // network operations run through a bounded worker pool. Events are
-        // independent objects, so out-of-order completion is safe; an event
-        // is only marked sent after its upload succeeded.
-        let mut jobs: Vec<PushJob> = Vec::new();
-        {
-            let store = lock_store(store)?;
-            let pending = store.pending_events()?;
-            for (event_id, payload_json, blob_hash) in &pending {
-                if let Some(hash) = blob_hash.as_deref()
-                    && store.has_blob(hash)
-                {
-                    let blob_key = self.scoped_key(&format!("blobs/{hash}.enc"));
-                    let png = store.read_blob(hash)?;
-                    jobs.push(PushJob::Blob { key: blob_key, png });
+        // 1. Read at most one PNG per worker, and only on a remote miss.
+        push_pending(
+            store,
+            &mut report,
+            |hash| {
+                let key = self.scoped_key(&format!("blobs/{hash}.enc"));
+                if self.head_exists(&key)? {
+                    return Ok(false);
                 }
-                let evt_key = self.scoped_key(&format!("events/{local_device_id}/{event_id}.enc"));
-                jobs.push(PushJob::Event {
-                    event_id: event_id.clone(),
-                    key: evt_key,
-                    payload: payload_json.as_bytes().to_vec(),
-                });
-            }
-        }
-        if !jobs.is_empty() {
-            let outcomes = parallel_map(&jobs, |job| self.run_push_job(job));
-            let mut first_err: Option<SyncError> = None;
-            {
-                let store = lock_store(store)?;
-                for res in outcomes {
-                    match res {
-                        Ok(PushOutcome::Blob(counted)) => {
-                            if counted {
-                                report.uploaded_blobs += 1;
-                            }
-                        }
-                        Ok(PushOutcome::Event(event_id)) => {
-                            store.mark_event_sent(&event_id)?;
-                            report.uploaded_events += 1;
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-        }
+                let png = lock_store(store)?.read_blob(hash)?;
+                self.put_encrypted(&key, &png)?;
+                Ok(true)
+            },
+            |event_id, payload| {
+                let key = self.scoped_key(&format!("events/{local_device_id}/{event_id}.enc"));
+                self.put_encrypted(&key, payload)
+            },
+        )?;
 
         // 2. Pull unseen remote events from all devices. Seen keys are
         // resolved with one batched query instead of one query per key.
@@ -190,9 +140,7 @@ impl S3SyncClient {
         let local_prefix = self.scoped_key(&format!("events/{local_device_id}/"));
         let unseen: Vec<String> = keys
             .into_iter()
-            .filter(|k| {
-                !k.starts_with(&local_prefix) && k.ends_with(".enc") && !seen.contains(k)
-            })
+            .filter(|k| !k.starts_with(&local_prefix) && k.ends_with(".enc") && !seen.contains(k))
             .collect();
 
         // Download + decrypt + parse in parallel, keeping key order.
@@ -213,7 +161,7 @@ impl S3SyncClient {
         // applying it later is content-addressed and idempotent.
         let mut blob_map: std::collections::HashMap<String, Vec<u8>> =
             std::collections::HashMap::new();
-        let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut wanted = HashSet::new();
         let mut needed: Vec<(String, String)> = Vec::new();
         {
             let store = lock_store(store)?;
@@ -272,29 +220,6 @@ impl S3SyncClient {
         Ok(report)
     }
 
-    fn run_push_job(&self, job: &PushJob) -> Result<PushOutcome, SyncError> {
-        match job {
-            PushJob::Blob { key, png } => {
-                if self.head_exists(key)? {
-                    Ok(PushOutcome::Blob(false))
-                } else {
-                    let sealed = crypto::seal(&self.key, key.as_bytes(), png)?;
-                    self.put_object(key, sealed)?;
-                    Ok(PushOutcome::Blob(true))
-                }
-            }
-            PushJob::Event {
-                event_id,
-                key,
-                payload,
-            } => {
-                let sealed = crypto::seal(&self.key, key.as_bytes(), payload)?;
-                self.put_object(key, sealed)?;
-                Ok(PushOutcome::Event(event_id.clone()))
-            }
-        }
-    }
-
     fn head_exists(&self, key: &str) -> Result<bool, SyncError> {
         let action = self.bucket.head_object(Some(&self.credentials), key);
         let url = action.sign(Duration::from_secs(120));
@@ -312,7 +237,8 @@ impl S3SyncClient {
         }
     }
 
-    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<(), SyncError> {
+    fn put_encrypted(&self, key: &str, payload: &[u8]) -> Result<(), SyncError> {
+        let body = crypto::seal(&self.key, key.as_bytes(), payload)?;
         let action = self.bucket.put_object(Some(&self.credentials), key);
         let url = action.sign(Duration::from_secs(300));
         let resp = self.http.put(url).body(body).send()?;
@@ -359,8 +285,8 @@ impl S3SyncClient {
             if !(200..300).contains(&status) {
                 return Err(SyncError::RemoteStatus { status, body: xml });
             }
-            let parsed: ListObjectsV2Response = ListObjectsV2::parse_response(&xml)
-                .map_err(|e| SyncError::Xml(e.to_string()))?;
+            let parsed: ListObjectsV2Response =
+                ListObjectsV2::parse_response(&xml).map_err(|e| SyncError::Xml(e.to_string()))?;
             for item in parsed.contents {
                 all.push(item.key);
             }
@@ -371,6 +297,41 @@ impl S3SyncClient {
         }
         Ok(all)
     }
+}
+
+/// Confirm all referenced blobs before publishing any event in this snapshot.
+/// This also keeps later pin and delete events behind a failed image upload.
+fn push_pending(
+    store: &Mutex<ClipStore>,
+    report: &mut SyncReport,
+    ensure_blob: impl Fn(&str) -> Result<bool, SyncError> + Sync,
+    send_event: impl Fn(&str, &[u8]) -> Result<(), SyncError> + Sync,
+) -> Result<(), SyncError> {
+    let pending = lock_store(store)?.pending_events()?;
+    let hashes: Vec<_> = pending
+        .iter()
+        .filter_map(|(_, _, hash)| hash.as_deref())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    for uploaded in parallel_map(&hashes, |hash| ensure_blob(hash)) {
+        report.uploaded_blobs += usize::from(uploaded?);
+    }
+
+    let mut first_error = None;
+    let outcomes = parallel_map(&pending, |(id, json, _)| send_event(id, json.as_bytes()));
+    for ((id, _, _), result) in pending.iter().zip(outcomes) {
+        match result {
+            Ok(()) => {
+                lock_store(store)?.mark_event_sent(id)?;
+                report.uploaded_events += 1;
+            }
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn lock_store(store: &Mutex<ClipStore>) -> Result<MutexGuard<'_, ClipStore>, SyncError> {
@@ -400,13 +361,18 @@ where
             let results = &results;
             let next = &next;
             let work = &work;
-            scope.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= items.len() {
-                    break;
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let out = work(&items[i]).map_err(|e| e.to_string());
+                    results
+                        .lock()
+                        .expect("results mutex poisoned")
+                        .push((i, out));
                 }
-                let out = work(&items[i]).map_err(|e| e.to_string());
-                results.lock().expect("results mutex poisoned").push((i, out));
             });
         }
     });
@@ -416,4 +382,75 @@ where
         .into_iter()
         .map(|(_, r)| r.map_err(SyncError::Worker))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::NewClipInput;
+
+    #[test]
+    fn image_events_wait_for_one_shared_blob_and_retry_independently() {
+        let dir = std::env::temp_dir().join(format!("klip-outbox-{}", ulid::Ulid::new()));
+        let mut store = ClipStore::open(&dir).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = NewClipInput {
+            kind: ClipKind::Image,
+            text: None,
+            png_bytes: Some(png.into_inner()),
+            source_app: None,
+            copied_at_ms: None,
+            pinned: false,
+            copy_count: None,
+        };
+        store
+            .capture_local(image.clone(), "dev", "mac", true)
+            .unwrap();
+        store.capture_local(image, "dev", "mac", true).unwrap();
+        let store = Mutex::new(store);
+        let mut report = SyncReport::default();
+        let result = push_pending(
+            &store,
+            &mut report,
+            |_| {
+                assert!(store.try_lock().is_ok());
+                Err(SyncError::Worker("blob failed".into()))
+            },
+            |_, _| panic!("event published before its blob"),
+        );
+        assert!(result.is_err());
+        let pending = store.lock().unwrap().pending_events().unwrap();
+        assert_eq!(pending.len(), 2);
+
+        let mut report = SyncReport::default();
+        let result = push_pending(
+            &store,
+            &mut report,
+            |_| Ok(true),
+            |id, _| {
+                if id == pending[0].0 {
+                    return Err(SyncError::Worker("event failed".into()));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(report.uploaded_blobs, 1);
+        assert_eq!(report.uploaded_events, 1);
+        assert_eq!(
+            store.lock().unwrap().pending_events().unwrap(),
+            pending[..1]
+        );
+
+        let mut report = SyncReport::default();
+        push_pending(&store, &mut report, |_| Ok(false), |_, _| Ok(())).unwrap();
+        assert_eq!(report.uploaded_blobs, 0);
+        assert_eq!(report.uploaded_events, 1);
+        assert!(store.lock().unwrap().pending_events().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
