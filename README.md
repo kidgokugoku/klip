@@ -15,6 +15,15 @@ Raycast-style cross-platform clipboard manager (macOS + Windows) with local SQLi
 - Klip skips capture when it cannot read clipboard formats. Auto-paste checks the original target before sending the keystroke. If focus restoration fails, the item may already be on the clipboard.
 - With sync enabled, local edits and their outgoing events commit together. Klip retains pending images through cleanup and confirms all images in a batch are available remotely before sending its events. A failed image upload leaves the batch queued for retry.
 
+### Incremental R2 sync (v2)
+
+- Klip publishes an encrypted, immutable sequence of batches per device, plus a small encrypted committed head. Images remain content-addressed and independently encrypted; batches are published only after their required images are present.
+- A device discovers other devices through the head prefix and downloads only committed batches after its own durable SQLite cursor. Head discovery does not list the growing event history. An interrupted upload reuses its durable reserved batch; an interrupted download does not advance the cursor until the batch has been applied.
+- CLI and desktop use an OS advisory lock beside the shared database, so they cannot publish concurrent batches from the same local store. R2 conditional writes protect the stream head from competing publishers.
+- Upgrade all devices and the CLI together. The v2 client imports the existing encrypted v1 event history and periodically reconciles legacy events during transition; an old client cannot read v2 batches. No bucket objects are automatically deleted or rewritten by migration. Keep the same R2 endpoint, bucket, prefix and E2EE key. Do not use an old client to overwrite or roll back the new protocol.
+- The initial catch-up (and periodic legacy reconciliation) can still scan the legacy history. After that, ordinary incremental cycles scale with the number of device heads and new batches, not the accumulated v2 history. Legacy reconciliation is not a substitute for upgrading other devices.
+
+
 ## Default Shortcuts
 
 - **macOS global toggle**: `Control+Space`

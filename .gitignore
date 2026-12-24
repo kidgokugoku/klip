@@ -4,3 +4,4 @@ apps/desktop/dist/
 apps/desktop/src-tauri/gen/
 .DS_Store
 *.log
+.codegraph/
